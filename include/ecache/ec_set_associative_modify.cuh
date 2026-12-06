@@ -515,6 +515,10 @@ cudaError_t ComputeSetReplaceData(
         return cudaGetLastError();
     }
 
+// Use 64-bit byte offsets because a single cache table can exceed 4 GiB
+// (`(set * NUM_WAYS + w) * embed_width_in_bytes >= 2^32`), and batch
+// `keyID * value_stride` can likewise exceed 4 GiB; 32-bit arithmetic wraps
+// and causes update()/update_accumulate() to overwrite the wrong cache slot.
 template<typename KeyType, typename TagType, uint32_t NUM_WAYS, bool invalidate_only = false>
 __global__ void SetUpdateDataKernel(
     int8_t* cache_ptr,
@@ -522,8 +526,8 @@ __global__ void SetUpdateDataKernel(
     const KeyType* __restrict__ keys,
     uint32_t num_keys,
     uint32_t num_sets,
-    uint32_t value_stride,
-    uint32_t embed_width_in_bytes,
+    uint64_t value_stride,
+    uint64_t embed_width_in_bytes,
     const TagType* __restrict__ tags,
     uint32_t max_update_size,
     void* __restrict__ replace_entries,
@@ -554,8 +558,11 @@ __global__ void SetUpdateDataKernel(
                         entries[curr_num_replace_entries].dst = nullptr;
                         entries[curr_num_replace_entries].tag = sentinel_key;
                     } else {
-                        int8_t* dst_ptr = cache_ptr + ( set * NUM_WAYS + w ) * embed_width_in_bytes;
-                        entries[curr_num_replace_entries].src = values + keyID * value_stride;
+                        const uint64_t slot = static_cast<uint64_t>(set) * NUM_WAYS +
+                                              static_cast<uint64_t>(w);
+                        int8_t* dst_ptr = cache_ptr + slot * embed_width_in_bytes;
+                        entries[curr_num_replace_entries].src =
+                            values + static_cast<uint64_t>(keyID) * value_stride;
                         entries[curr_num_replace_entries].dst = dst_ptr;
                         entries[curr_num_replace_entries].tag = embed_cache_construct_tag<TagType>(key, num_sets);
                     }
@@ -616,8 +623,8 @@ cudaError_t ComputeSetUpdateData(
     SetUpdateDataKernel<KeyType, TagType, NUM_WAYS><<<gridSize, blockSize, 0, stream>>>(
         cache_ptr, values, keys, static_cast<uint32_t>(num_keys),
         static_cast<uint32_t>(num_sets),
-        static_cast<uint32_t>(value_stride),
-        static_cast<uint32_t>(embed_width_in_bytes),
+        value_stride,
+        embed_width_in_bytes,
         tags, max_update_size, replace_entries, sentinel_key);
 
     return cudaGetLastError();
