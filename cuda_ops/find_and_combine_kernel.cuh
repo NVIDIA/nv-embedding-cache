@@ -53,6 +53,7 @@ template<DataType_t ELEMENT_TYPE_ID, typename INDEX_TYPE, typename ACC_TYPE, typ
          uint32_t SZ_ACCUM, uint32_t MASK>
 __launch_bounds__(128, 1)
 __global__ void find_and_combine(const uint32_t batchSz,
+                               const uint32_t numKeysTotal,
                                const int8_t* __restrict__ table,
                                const INDEX_TYPE* __restrict__ indices,
                                const INDEX_TYPE* __restrict__ offsets,
@@ -77,8 +78,19 @@ __global__ void find_and_combine(const uint32_t batchSz,
     uint32_t hotness = num_hot;
     INDEX_TYPE sampleStart = sampleId * hotness;
     if (!is_fixed_hotness) {
-        sampleStart = offsets[sampleId];
-        hotness = offsets[sampleId + 1] - sampleStart;
+        // Clamp the bag to [0, numKeys], with numKeys the trailing sentinel bounded by the lookup's
+        // key count, so malformed offsets can't read past the keys / gathered rows: a decreasing
+        // bag is empty (hotness is unsigned and would otherwise wrap) and an overlong one is
+        // truncated.
+        const INDEX_TYPE zero = 0;
+        const INDEX_TYPE lastOffset = offsets[batchSz] > zero ? offsets[batchSz] : zero;
+        const INDEX_TYPE numKeys = static_cast<uint64_t>(lastOffset) < numKeysTotal
+                                       ? lastOffset
+                                       : static_cast<INDEX_TYPE>(numKeysTotal);
+        const INDEX_TYPE start = offsets[sampleId] > zero ? offsets[sampleId] : zero;
+        sampleStart = start < numKeys ? start : numKeys;
+        const INDEX_TYPE end = offsets[sampleId + 1] > sampleStart ? offsets[sampleId + 1] : sampleStart;
+        hotness = static_cast<uint32_t>((end < numKeys ? end : numKeys) - sampleStart);
     }
 
     const uint32_t hotnessTid = threadIdx.x;
@@ -91,6 +103,10 @@ __global__ void find_and_combine(const uint32_t batchSz,
     const INDEX_TYPE sampleEnd = sampleStart + hotness;
     const INDEX_TYPE* currIdx = indices + sampleStart;
     for (int base_offset = 0; base_offset < rowSizeInVecs; base_offset += SUBWARP_WIDTH * SZ_ACCUM) {
+      // Wide rows take several passes over the same keys; count each key's miss only once.
+      if (base_offset > 0) {
+          cache.count_misses = false;
+      }
       for (uint32_t k = 0; k < SZ_ACCUM; k++)
       {
           InitAcc(acc[k]);
@@ -100,25 +116,26 @@ __global__ void find_and_combine(const uint32_t batchSz,
       }
       for (int i = 0; i < hotness; i += SUBWARP_WIDTH)
       {
-          // TODO: should be conditional load
-          INDEX_TYPE laneIdx = ((i + hotnessTid) < hotness)
-              ? (load_indices ? __ldcv(currIdx + i + hotnessTid) : (sampleStart + i + hotnessTid))
-              : 0;
-          uint64_t lanePtr = AddressFunctor<INDEX_TYPE, CacheDataT>::get_address(laneIdx, table, 0, cache);
+          // Lanes past the bag's end resolve no key, so they don't count cache misses.
+          uint64_t lanePtr = 0;
+          if ((i + hotnessTid) < hotness) {
+              const INDEX_TYPE laneIdx =
+                  load_indices ? __ldcv(currIdx + i + hotnessTid) : (sampleStart + i + hotnessTid);
+              lanePtr = AddressFunctor<INDEX_TYPE, CacheDataT>::get_address(laneIdx, table, 0, cache);
+          }
           #pragma unroll 4
           for (int s = 0; s < SUBWARP_WIDTH; s++)
           {
               uint64_t ptr = __shfl_sync(0xffffffff, lanePtr, s, SUBWARP_WIDTH);
-              ELEMENT_TYPE qscale = 1;
-              ELEMENT_TYPE qoffset = 0;
-              if (QuantizationHelper<ELEMENT_TYPE_ID>::has_scale) {
-                  memcpy(&qscale, (const char*)(ptr) + rowSizeInElements * QuantizationHelper<ELEMENT_TYPE_ID>::element_size, sizeof(ELEMENT_TYPE));
-              }
-              if (QuantizationHelper<ELEMENT_TYPE_ID>::has_offset) {
-                  memcpy(&qoffset, (const char*)(ptr) + rowSizeInElements * QuantizationHelper<ELEMENT_TYPE_ID>::element_size + sizeof(ELEMENT_TYPE), sizeof(ELEMENT_TYPE));
-              }
-
               if ((sampleStart + i + s) < sampleEnd) {
+                  ELEMENT_TYPE qscale = 1;
+                  ELEMENT_TYPE qoffset = 0;
+                  if (QuantizationHelper<ELEMENT_TYPE_ID>::has_scale) {
+                      memcpy(&qscale, (const char*)(ptr) + rowSizeInElements * QuantizationHelper<ELEMENT_TYPE_ID>::element_size, sizeof(ELEMENT_TYPE));
+                  }
+                  if (QuantizationHelper<ELEMENT_TYPE_ID>::has_offset) {
+                      memcpy(&qoffset, (const char*)(ptr) + rowSizeInElements * QuantizationHelper<ELEMENT_TYPE_ID>::element_size + sizeof(ELEMENT_TYPE), sizeof(ELEMENT_TYPE));
+                  }
                   for (uint32_t k = 0; k < SZ_ACCUM; k++)
                   {
                       uint32_t offset = base_offset + hotnessTid + k * SUBWARP_WIDTH;
@@ -152,7 +169,9 @@ __global__ void find_and_combine(const uint32_t batchSz,
           }
       }
 
-      OUT_VEC_TYPE* currOut = reinterpret_cast<OUT_VEC_TYPE*>(pOutput + sampleId * rowSizeInElements);
+      // 64-bit: num_bags * row elements can exceed 2^31.
+      OUT_VEC_TYPE* currOut =
+          reinterpret_cast<OUT_VEC_TYPE*>(pOutput + static_cast<int64_t>(sampleId) * rowSizeInElements);
 
       // TODO: try loop on acc size
       for (int32_t j = hotnessTid + base_offset, k = 0; k < SZ_ACCUM; j += SUBWARP_WIDTH, ++k)
@@ -177,7 +196,7 @@ __global__ void find_and_combine(const uint32_t batchSz,
 
 // Pointer to any find_and_combine instantiation with these parameter types.
 template<typename INDEX_TYPE, typename WEIGHT_TYPE, typename OUTPUT_TYPE, typename CacheDataT>
-using nve_fac_kernel_t = void (*)(uint32_t, const int8_t*, const INDEX_TYPE*, const INDEX_TYPE*,
+using nve_fac_kernel_t = void (*)(uint32_t, uint32_t, const int8_t*, const INDEX_TYPE*, const INDEX_TYPE*,
                                   const WEIGHT_TYPE*, int32_t, CacheDataT, int32_t, OUTPUT_TYPE*,
                                   bool, bool);
 
@@ -218,6 +237,7 @@ template<typename INDEX_TYPE, typename WEIGHT_TYPE, typename OUTPUT_TYPE, typena
 __attribute__((noinline, visibility("hidden")))
 void nve_fac_launch(const void* kernel,
                     uint32_t batchSz,
+                    uint32_t numKeysTotal,
                     const int8_t* table,
                     const INDEX_TYPE* indices,
                     const INDEX_TYPE* offsets,
@@ -231,10 +251,11 @@ void nve_fac_launch(const void* kernel,
                     cudaStream_t stream)
 {
     OUTPUT_TYPE* pOutput = reinterpret_cast<OUTPUT_TYPE*>(output);
-    void* args[] = {&batchSz, &table, &indices, &offsets, &weights, &num_hot, &cache,
-                    &rowSizeInElements, &pOutput, &is_fixed_hotness, &load_indices};
+    void* args[] = {&batchSz, &numKeysTotal, &table, &indices, &offsets, &weights, &num_hot,
+                    &cache, &rowSizeInElements, &pOutput, &is_fixed_hotness, &load_indices};
     static_assert(std::is_same_v<nve_fac_kernel_t<INDEX_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>,
-                                 void (*)(decltype(batchSz), decltype(table), decltype(indices),
+                                 void (*)(decltype(batchSz), decltype(numKeysTotal),
+                                          decltype(table), decltype(indices),
                                           decltype(offsets), decltype(weights), decltype(num_hot),
                                           decltype(cache), decltype(rowSizeInElements),
                                           decltype(pOutput), decltype(is_fixed_hotness),
@@ -267,6 +288,7 @@ inline uint32_t get_mask(PoolingType_t pooling_type) {
 
 template<DataType_t ELEMENT_TYPE_ID, typename INDEX_TYPE, typename ACC_TYPE, typename WEIGHT_TYPE, typename OUTPUT_TYPE, typename CacheDataT>
 void call_find_and_combine_kernel_types_resolved(const uint32_t batchSz,
+                             const uint32_t num_keys,
                              const int8_t* __restrict__ table,
                              const INDEX_TYPE* __restrict__ indices,
                              const INDEX_TYPE* __restrict__ offsets,
@@ -416,13 +438,14 @@ void call_find_and_combine_kernel_types_resolved(const uint32_t batchSz,
 #undef NVE_FAC_SELECT_MASK
 #undef NVE_FAC_SELECT_FLAG_MASKS
     nve_fac_launch<INDEX_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(
-        kernel, batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements,
+        kernel, batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements,
         output, is_fixed_hotness, load_indices, stream);
     NVE_CHECK_(cudaGetLastError()); // Check kernel launch didn't generate an error
 }
 
 template<typename ACC_TYPE, typename WEIGHT_TYPE, typename OUTPUT_TYPE, typename INDEX_TYPE, typename CacheDataT>
 void call_find_and_combine_kernel_acc_weight_type(const uint32_t batchSz,
+                              const uint32_t num_keys,
                               const int8_t* __restrict__ table,
                               const INDEX_TYPE* __restrict__ indices,
                               const INDEX_TYPE* __restrict__ offsets,
@@ -439,22 +462,22 @@ void call_find_and_combine_kernel_acc_weight_type(const uint32_t batchSz,
 {
     switch (element_type) {
       case DataType_t::Float32:
-        call_find_and_combine_kernel_types_resolved<DataType_t::Float32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::Float32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       case DataType_t::Float16:
-        call_find_and_combine_kernel_types_resolved<DataType_t::Float16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::Float16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       case DataType_t::QUint8RowwiseF32:
-        call_find_and_combine_kernel_types_resolved<DataType_t::QUint8RowwiseF32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::QUint8RowwiseF32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       case DataType_t::QInt8RowwiseF32:
-        call_find_and_combine_kernel_types_resolved<DataType_t::QInt8RowwiseF32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::QInt8RowwiseF32, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       case DataType_t::QUint8RowwiseF16:
-        call_find_and_combine_kernel_types_resolved<DataType_t::QUint8RowwiseF16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::QUint8RowwiseF16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       case DataType_t::QInt8RowwiseF16:
-        call_find_and_combine_kernel_types_resolved<DataType_t::QInt8RowwiseF16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
+        call_find_and_combine_kernel_types_resolved<DataType_t::QInt8RowwiseF16, INDEX_TYPE, ACC_TYPE, WEIGHT_TYPE, OUTPUT_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, weights, num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, output, stream);
         break;
       default:
         NVE_THROW_("Unsupported element type ", element_type);
@@ -500,10 +523,10 @@ void call_find_and_combine_kernel(const uint32_t num_keys,
     do {                                                                                                                                                                                                                                                  \
         switch (output_type) {                                                                                                                                                                                                                            \
           case DataType_t::Float32:                                                                                                                                                                                                                       \
-            call_find_and_combine_kernel_acc_weight_type<ACC_T, WEIGHT_T, float, INDEX_TYPE, CacheDataT>(batchSz, table, indices, offsets, static_cast<const WEIGHT_T*>(weights), num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, element_type, output, stream); \
+            call_find_and_combine_kernel_acc_weight_type<ACC_T, WEIGHT_T, float, INDEX_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, static_cast<const WEIGHT_T*>(weights), num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, element_type, output, stream); \
             break;                                                                                                                                                                                                                                        \
           case DataType_t::Float16:                                                                                                                                                                                                                       \
-            call_find_and_combine_kernel_acc_weight_type<ACC_T, WEIGHT_T, __half, INDEX_TYPE, CacheDataT>(batchSz, table, indices, offsets, static_cast<const WEIGHT_T*>(weights), num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, element_type, output, stream); \
+            call_find_and_combine_kernel_acc_weight_type<ACC_T, WEIGHT_T, __half, INDEX_TYPE, CacheDataT>(batchSz, num_keys, table, indices, offsets, static_cast<const WEIGHT_T*>(weights), num_hot, cache, rowSizeInElements, hot_type, pooling_type, load_indices, element_type, output, stream); \
             break;                                                                                                                                                                                                                                        \
           default:                                                                                                                                                                                                                                        \
             NVE_THROW_("Unsupported output type ", output_type);                                                                                                                                                                                          \

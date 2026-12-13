@@ -18,6 +18,8 @@
 #include <torch/csrc/stable/library.h>
 #include <optional>
 
+#include "nve_collection_ops.hpp"
+
 // Suppress deprecation warnings for to<T>/from<T> — newer torch (25.06+)
 // moved them to torch::stable::detail:: but the old API still works.
 #pragma GCC diagnostic push
@@ -86,6 +88,8 @@ STABLE_TORCH_LIBRARY_IMPL(nve_ops, CUDA, m) {
     m.impl("embedding_lookup", embedding_lookup_cuda_boxed);
     m.impl("embedding_lookup_with_pooling",
            embedding_lookup_with_pooling_cuda_boxed);
+    m.impl("collection_lookup_pooled", TORCH_BOX(&nve::collection_lookup_pooled_cuda));
+    m.impl("collection_lookup", TORCH_BOX(&nve::collection_lookup_cuda));
 }
 
 #pragma GCC diagnostic pop

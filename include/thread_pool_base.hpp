@@ -21,6 +21,7 @@
 #include <array>
 #include <bit_ops.hpp>
 #include <common.hpp>
+#include <exception>
 #include <future>
 #include <string>
 #include <vector>
@@ -45,12 +46,30 @@ inline void await(std::thread& thread) {
 }
 
 /**
- * Block until all results are availble. This will re-throw any exceptions.
+ * Block until all results are available, then re-throw the first exception (if any). Waiting for
+ * every task first matters: the remaining tasks may still reference the caller's state.
  */
 template <typename It>
 inline void await(It first, It last) {
+  std::exception_ptr first_error;
   for (; first != last; ++first) {
-    await(*first);
+    try {
+      await(*first);
+    } catch (...) {
+      if (!first_error) first_error = std::current_exception();
+    }
+  }
+  if (first_error) std::rethrow_exception(first_error);
+}
+
+/**
+ * Block until every valid future in [first, last) is ready, without consuming results. Used when
+ * submission failed partway, so that already-queued tasks can't outlive the caller's state.
+ */
+template <typename It>
+inline void wait_valid(It first, It last) noexcept {
+  for (; first != last; ++first) {
+    if (first->valid()) first->wait();
   }
 }
 
@@ -152,7 +171,10 @@ class ThreadPool {
                            result_type* results = nullptr, int64_t workgroup = 0);
 
   /**
-   * Schedule a number of tasks, and await their conclusion.
+   * Schedule a number of tasks, and await their conclusion. A caller that is a worker of an NVE
+   * thread pool runs every task no worker has started yet, so calling this from inside a pool task
+   * cannot deadlock. So does any caller of a single-workgroup pool. Other callers just wait, keeping
+   * all tasks on their workgroup's workers.
    *
    * @param task_idx Index, from which to start assigning task numbers.
    * @param num_tasks Number of tasks to execute.
@@ -163,21 +185,16 @@ class ThreadPool {
   virtual int64_t execute_n(int64_t task_idx, const int64_t num_tasks,
                             const indexed_task_type& task, const int64_t workgroup = 0) {
     if (num_tasks <= 0) return task_idx;
+    return execute_dynamic_(task_idx, num_tasks, task, &workgroup, 1, num_tasks);
+  }
 
-    static constexpr int64_t N{1024 / sizeof(result_type)};
-    static_assert(N > 0);
-
-    if (num_tasks <= N) {
-      result_type results[N];
-      task_idx = submit_n(task_idx, num_tasks, task, results, workgroup);
-      await_n(results, num_tasks);
-    } else {
-      std::vector<result_type> results(to_uint(num_tasks));
-      task_idx = submit_n(task_idx, num_tasks, task, results.data(), workgroup);
-      await(results.begin(), results.end());
-    }
-
-    return task_idx;
+  /**
+   * @return Number of worker threads that run tasks submitted to `workgroup`. Defaults to
+   * num_workers(); pools with several workgroups should return that group's own count.
+   */
+  virtual int64_t workgroup_num_workers(int64_t workgroup) const noexcept {
+    (void)workgroup;
+    return num_workers();
   }
 
   /**
@@ -209,14 +226,17 @@ class ThreadPool {
 
       const int64_t n{std::min(num_tasks, tasks_per_workgroup)};
       task_idx = submit_n(task_idx, n, task, results, wg);
-      results += tasks_per_workgroup;
+      if (results) {
+        results += tasks_per_workgroup;
+      }
     }
 
     return task_idx;
   }
 
   /**
-   * Schedule a number of tasks, and await their conclusion.
+   * Schedule a number of tasks, and await their conclusion. Callers run tasks themselves under the
+   * same rule as the single-workgroup execute_n.
    *
    * @param task_idx Index, from which to start assigning task numbers.
    * @param num_tasks Number of tasks to execute.
@@ -233,23 +253,15 @@ class ThreadPool {
     if (num_tasks <= 0) return task_idx;
     // With a single workgroup there is nothing to distribute; use the (virtual) direct path.
     if (num_workgroups() == 1) return execute_n(task_idx, num_tasks, task, 0);
+    NVE_CHECK_(first_workgroup < last_workgroup, "Must select at least one workgroup!");
 
-    static constexpr int64_t N{1024 / sizeof(result_type)};
-    static_assert(N > 0);
-
-    if (num_tasks <= N) {
-      result_type results[N];
-      task_idx = submit_n(task_idx, num_tasks, task, results, first_workgroup,
-                          last_workgroup, tasks_per_workgroup);
-      await_n(results, num_tasks);
-    } else {
-      std::vector<result_type> results(to_uint(num_tasks));
-      task_idx = submit_n(task_idx, num_tasks, task, results.data(), first_workgroup,
-                          last_workgroup, tasks_per_workgroup);
-      await(results.begin(), results.end());
+    std::vector<int64_t> workgroups;
+    for (It it{first_workgroup}; it != last_workgroup; ++it) {
+      workgroups.push_back(*it % num_workgroups());
     }
-
-    return task_idx;
+    return execute_dynamic_(task_idx, num_tasks, task, workgroups.data(),
+                            static_cast<int64_t>(workgroups.size()),
+                            std::max<int64_t>(tasks_per_workgroup, 1));
   }
 
   template <typename Collection>
@@ -267,6 +279,24 @@ class ThreadPool {
     return execute_n(task_idx, num_tasks, task, workgroups.begin(), workgroups.end(),
                      tasks_per_workgroup);
   }
+
+ protected:
+  // Marks the calling thread as a pool worker; call once at the start of each worker thread.
+  static void mark_pool_worker_() noexcept;
+
+ private:
+  /**
+   * Runs tasks [task_idx, task_idx + num_tasks) and waits for them. Bursts of
+   * `tasks_per_workgroup` tasks go round-robin to `workgroups`; each workgroup's tasks are claimed
+   * in order from a shared counter by at most workgroup_num_workers() helper tasks queued on it
+   * (more could never run at once), and by the caller if it is a pool worker or the pool has a
+   * single workgroup. Such a caller claims until nothing is left, so it only ever waits on running
+   * tasks: nested execute_n calls from inside pool tasks cannot deadlock, whatever the pool size.
+   * Rethrows the submission error, else the first task error, once all claimed tasks finished.
+   */
+  int64_t execute_dynamic_(int64_t task_idx, int64_t num_tasks, const indexed_task_type& task,
+                           const int64_t* workgroups, int64_t num_groups,
+                           int64_t tasks_per_workgroup);
 };
 
 }  // namespace nve

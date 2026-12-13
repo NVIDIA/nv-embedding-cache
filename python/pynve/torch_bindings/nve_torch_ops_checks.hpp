@@ -46,9 +46,9 @@ inline void check_index_tensor(const torch::stable::Tensor& t, const char* name)
 
 // Validates CSR bag offsets at the shape level. The bag ops use torch's
 // include_last_offset=True convention: num_bags + 1 entries, so at least two.
-// Value-level checks (start at 0, non-decreasing, trailing sentinel equal to
-// the number of keys) run in pool_gathered_host, where the offsets are
-// host-readable on every entry path.
+// Value-level checks run in the layer binding: its bounds_check_mode checks the
+// bags, and host pooling also requires offsets[0] == 0 and a trailing sentinel
+// equal to the number of keys.
 inline void check_bag_offsets(const torch::stable::Tensor& offsets) {
     check_index_tensor(offsets, "offsets");
     if (offsets.numel() < 2) {

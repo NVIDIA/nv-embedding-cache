@@ -48,6 +48,9 @@ class EmbeddingLayerBase {
     // Sparse layout used to describe bag membership.
     SparseType_t sparse_type {SparseType_t::Fixed};
     // CSR offsets must be of the same type as the layer's Key type. Ignored for Fixed.
+    // Layers don't validate them (see OffsetChecker for an opt-in check). Malformed bags (outside
+    // [0, num_keys] or decreasing) are clamped by every layer's pooling, except float16/float32
+    // GPUEmbeddingLayer tables, where they are undefined behaviour and can read out of bounds.
     const void* csr_offsets {nullptr};
     int64_t num_csr_offsets {0};
     // Number of keys per bag for Fixed. Ignored for CSR.

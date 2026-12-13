@@ -17,12 +17,17 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+
 #include "emb_layer_utils.hpp"
 #include <buffer_wrapper.hpp>
 #include <embedding_layer.hpp>
 #include <linear_embedding_layer.hpp>
 #include <execution_context.hpp>
 #include <gpu_table.hpp>
+#include <thread_pool.hpp>
 #include <host_table.hpp>
 #include <key_utils.hpp>
 #include <memory>
@@ -1051,6 +1056,55 @@ TEST(UVMValidation, RejectsDefaultRowOutsideTable) {
   EXPECT_THROW((void)std::make_shared<LinearUVMEmbeddingLayer<int64_t>>(lcfg, gpu_tab), Exception);
 }
 
+// A plain lookup writes a full stored row per key at output_stride, so a narrower stride must be
+// rejected rather than run past the caller's output.
+TEST(UVMValidation, PlainLookupRejectsStrideBelowRowSize) {
+  cudaGetLastError();  // Clear potential errors left by previous tests.
+  constexpr int64_t num_rows = 64;
+  constexpr int64_t row_bytes = 128;
+  constexpr int64_t stride = 64;
+  constexpr uint8_t pad = 0xAB;
+  void* table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&table, num_rows * row_bytes));
+  std::memset(table, 0x11, num_rows * row_bytes);
+
+  GPUTableConfig cfg;
+  cfg.device_id = 0;
+  cfg.cache_size = 1l << 16;
+  cfg.row_size_in_bytes = row_bytes;
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.uvm_table = table;
+  cfg.uvm_num_rows = num_rows;
+  auto gpu_tab = std::make_shared<GpuTable<int64_t>>(cfg);
+
+  typename LinearUVMEmbeddingLayer<int64_t>::Config lcfg;
+  lcfg.insert_heuristic = std::make_shared<NeverInsertHeuristic>();
+  auto layer = std::make_shared<LinearUVMEmbeddingLayer<int64_t>>(lcfg, gpu_tab);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<int64_t> keys{1, 2, 3, 4, 5, 6, 7, 8};
+  const int64_t n = static_cast<int64_t>(keys.size());
+  const size_t out_bytes = static_cast<size_t>(n * stride);
+  // The caller's device output is followed by a guard region that must stay untouched.
+  void* output = nullptr;
+  NVE_CHECK_(cudaMalloc(&output, out_bytes + row_bytes));
+  NVE_CHECK_(cudaMemset(output, pad, out_bytes + row_bytes));
+  EXPECT_THROW(layer->lookup(ctx, n, keys.data(), output, stride, nullptr /*hitmask*/,
+                             nullptr /*pool_params*/, nullptr /*hitrates*/),
+               Exception);
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint8_t> out(out_bytes + row_bytes);
+  NVE_CHECK_(cudaMemcpy(out.data(), output, out.size(), cudaMemcpyDefault));
+  for (size_t i = out_bytes; i < out.size(); ++i) {
+    ASSERT_EQ(out[i], pad) << "byte " << i - out_bytes << " past the output was written";
+  }
+
+  ctx.reset();
+  NVE_CHECK_(cudaFree(output));
+  NVE_CHECK_(cudaFreeHost(table));
+}
+
 TEST(UVMValidation, RejectsNumRowsOutsideKeyType) {
   cudaGetLastError();  // Clear potential errors left by previous tests.
   constexpr int64_t row_bytes = 32;
@@ -1411,6 +1465,243 @@ TEST(UVMPaddedStride, InsertUpdateAccumulateWithPaddedValueStride) {
   });
   NVE_CHECK_(cudaDeviceSynchronize());
   ult.LookupAndCheck(keys);
+}
+
+// Pooled lookups must count each key's cache miss exactly once: not for the padding lanes of a bag
+// shorter than a warp (they used to look up key 0), and not again on each pass over a wide row.
+struct PooledHitrateCase {
+  int64_t hotness;
+  int64_t value_count;
+};
+class UVMPooledHitrate : public ::testing::TestWithParam<PooledHitrateCase> {};
+
+TEST_P(UVMPooledHitrate, MatchesPerKeyHitrate) {
+  using IndexT = int64_t;
+  const auto tc = GetParam();
+  constexpr int device_id = 0;
+  ScopedDevice dev(device_id);
+
+  constexpr int64_t num_rows = 4096;
+  const int64_t row_bytes = tc.value_count * static_cast<int64_t>(sizeof(float));
+  const size_t table_bytes = static_cast<size_t>(num_rows * row_bytes);
+  float* h_table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&h_table, table_bytes));
+  std::fill_n(h_table, table_bytes / sizeof(float), 1.0f);
+
+  GPUTableConfig cfg;
+  cfg.device_id = device_id;
+  cfg.cache_size = 1l << 26;
+  cfg.row_size_in_bytes = row_bytes;
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.uvm_table = h_table;
+  cfg.uvm_num_rows = num_rows;
+  cfg.count_misses = true;
+  auto gpu_tab = std::make_shared<GpuTable<IndexT>>(cfg);
+
+  typename LinearUVMEmbeddingLayer<IndexT>::Config lcfg;
+  lcfg.insert_heuristic = std::make_shared<NeverInsertHeuristic>();
+  auto layer = std::make_shared<LinearUVMEmbeddingLayer<IndexT>>(lcfg, gpu_tab);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  // Every other key is cached; key 0 (what padding lanes looked up) is neither cached nor used.
+  const int64_t num_keys = tc.hotness * 16;
+  std::vector<IndexT> keys(static_cast<size_t>(num_keys));
+  std::vector<IndexT> cached_keys;
+  for (int64_t i = 0; i < num_keys; ++i) {
+    keys[static_cast<size_t>(i)] = i + 1;
+    if ((i % 2) == 0) {
+      cached_keys.push_back(i + 1);
+    }
+  }
+  std::vector<float> cached_rows(cached_keys.size() * static_cast<size_t>(tc.value_count), 1.0f);
+  layer->insert(ctx, static_cast<int64_t>(cached_keys.size()), cached_keys.data(), row_bytes,
+                row_bytes, cached_rows.data(), 0);
+  NVE_CHECK_(cudaDeviceSynchronize());
+
+  float* output = nullptr;
+  NVE_CHECK_(cudaMallocHost(&output, static_cast<size_t>(num_keys * row_bytes)));
+
+  std::vector<float> per_key_hitrate(1);
+  layer->lookup(ctx, num_keys, keys.data(), output, row_bytes, nullptr /*hitmask*/,
+                nullptr /*pool_params*/, per_key_hitrate.data());
+  NVE_CHECK_(cudaDeviceSynchronize());
+  ASSERT_GT(per_key_hitrate[0], 0.0f);
+  ASSERT_LT(per_key_hitrate[0], 1.0f);
+
+  EmbeddingLayerBase::PoolingParams pp;
+  pp.pooling_type = PoolingType_t::Sum;
+  pp.sparse_type = SparseType_t::Fixed;
+  pp.fixed_hotness = tc.hotness;
+  pp.output_type = DataType_t::Float32;
+  std::vector<float> pooled_hitrate(1);
+  layer->lookup(ctx, num_keys, keys.data(), output, row_bytes, nullptr /*hitmask*/, &pp,
+                pooled_hitrate.data());
+  NVE_CHECK_(cudaDeviceSynchronize());
+  EXPECT_FLOAT_EQ(pooled_hitrate[0], per_key_hitrate[0]);
+
+  NVE_CHECK_(cudaFreeHost(output));
+  ctx.reset();
+  layer.reset();
+  gpu_tab.reset();
+  NVE_CHECK_(cudaFreeHost(h_table));
+}
+
+// value_count 512 needs two passes over the row (a pass covers 256 floats).
+INSTANTIATE_TEST_SUITE_P(PaddingAndWideRows, UVMPooledHitrate,
+                         ::testing::Values(PooledHitrateCase{1, 32}, PooledHitrateCase{5, 32},
+                                           PooledHitrateCase{32, 512}, PooledHitrateCase{3, 512}));
+
+// A lookup at a different output stride while rows are being collected for an auto-insert must
+// still return its rows and be left out of the collection, which then completes at its own stride.
+TEST(UVMAutoInsert, StrideChangeMidCollectionIsSkipped) {
+  using IndexT = int64_t;
+  constexpr int device_id = 0;
+  ScopedDevice dev(device_id);
+
+  constexpr int64_t num_rows = 1024;
+  constexpr int64_t row_floats = 32;
+  constexpr int64_t row_bytes = row_floats * static_cast<int64_t>(sizeof(float));
+  constexpr int64_t num_keys = 64;
+  float* h_table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&h_table, static_cast<size_t>(num_rows * row_bytes)));
+  for (int64_t i = 0; i < num_rows * row_floats; ++i) {
+    h_table[i] = static_cast<float>(i / row_floats);  // row r holds r
+  }
+
+  GPUTableConfig cfg;
+  cfg.device_id = device_id;
+  cfg.cache_size = 1l << 24;
+  cfg.row_size_in_bytes = row_bytes;
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.uvm_table = h_table;
+  cfg.uvm_num_rows = num_rows;
+  auto gpu_tab = std::make_shared<GpuTable<IndexT>>(cfg);
+
+  typename LinearUVMEmbeddingLayer<IndexT>::Config lcfg;
+  lcfg.insert_heuristic = std::make_shared<TestInsertHeuristic>();
+  lcfg.min_insert_freq_gpu = 0;
+  lcfg.min_insert_size_gpu = 2 * num_keys;  // two lookups complete a collection
+  auto layer = std::make_shared<LinearUVMEmbeddingLayer<IndexT>>(lcfg, gpu_tab);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  // Looks up num_keys consecutive keys from `first` at `stride` and checks every row.
+  const auto lookup = [&](IndexT first, int64_t stride, float* hitrate) {
+    std::vector<IndexT> keys(num_keys);
+    std::iota(keys.begin(), keys.end(), first);
+    const int64_t stride_floats = stride / static_cast<int64_t>(sizeof(float));
+    std::vector<float> output(static_cast<size_t>(num_keys * stride_floats), -1.f);
+    layer->lookup(ctx, num_keys, keys.data(), output.data(), stride, nullptr, nullptr, hitrate);
+    ctx->wait();
+    for (int64_t i = 0; i < num_keys; ++i) {
+      for (int64_t j = 0; j < row_floats; ++j) {
+        ASSERT_EQ(output[static_cast<size_t>(i * stride_floats + j)], static_cast<float>(first + i))
+            << "key " << first + i << " element " << j;
+      }
+    }
+  };
+
+  float hitrate = 0.f;
+  lookup(0, row_bytes, nullptr);                  // starts collecting at row_bytes
+  lookup(num_keys, 2 * row_bytes, nullptr);       // padded stride: skipped, used to throw
+  lookup(2 * num_keys, row_bytes, nullptr);       // completes the collection -> insert
+
+  lookup(num_keys, row_bytes, &hitrate);
+  EXPECT_FLOAT_EQ(hitrate, 0.f) << "keys of the skipped lookup were inserted";
+  lookup(0, row_bytes, &hitrate);
+  EXPECT_FLOAT_EQ(hitrate, 1.f) << "keys of the first collected lookup weren't inserted";
+  lookup(2 * num_keys, row_bytes, &hitrate);
+  EXPECT_FLOAT_EQ(hitrate, 1.f) << "keys of the last collected lookup weren't inserted";
+
+  ctx.reset();
+  layer.reset();
+  gpu_tab.reset();
+  NVE_CHECK_(cudaFreeHost(h_table));
+}
+
+// A context dropped while its auto-insert is pending is destroyed by that task when it releases
+// the last reference; the destructor must not wait for the very task it runs in.
+TEST(UVMAutoInsert, ContextDroppedBeforeInsertRuns) {
+  using IndexT = int64_t;
+  constexpr int device_id = 0;
+  ScopedDevice dev(device_id);
+
+  constexpr int64_t num_rows = 1024;
+  constexpr int64_t row_bytes = 32 * static_cast<int64_t>(sizeof(float));
+  constexpr int64_t num_keys = 64;
+  float* h_table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&h_table, static_cast<size_t>(num_rows * row_bytes)));
+  std::fill_n(h_table, num_rows * row_bytes / static_cast<int64_t>(sizeof(float)), 1.0f);
+
+  GPUTableConfig cfg;
+  cfg.device_id = device_id;
+  cfg.cache_size = 1l << 24;
+  cfg.row_size_in_bytes = row_bytes;
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.uvm_table = h_table;
+  cfg.uvm_num_rows = num_rows;
+  auto gpu_tab = std::make_shared<GpuTable<IndexT>>(cfg);
+
+  typename LinearUVMEmbeddingLayer<IndexT>::Config lcfg;
+  lcfg.insert_heuristic = std::make_shared<TestInsertHeuristic>();
+  lcfg.min_insert_freq_gpu = 0;
+  lcfg.min_insert_size_gpu = num_keys;  // the lookup below launches an insert
+  auto layer = std::make_shared<LinearUVMEmbeddingLayer<IndexT>>(lcfg, gpu_tab);
+
+  // Single worker, kept busy so the auto-insert is still queued when the context is dropped.
+  thread_pool_ptr_t pool{create_thread_pool(R"({"name": "auto_insert_tp", "num_workers": 1})"_json)};
+  std::atomic<bool> release{false};
+  auto blocker = pool->submit([&release] {
+    while (!release) {
+      std::this_thread::yield();
+    }
+  });
+
+  std::vector<IndexT> keys(num_keys);
+  std::iota(keys.begin(), keys.end(), 0);
+  std::vector<float> output(static_cast<size_t>(num_keys * row_bytes) / sizeof(float));
+  {
+    auto ctx = layer->create_execution_context(0, 0, pool, nullptr);
+    layer->lookup(ctx, num_keys, keys.data(), output.data(), row_bytes, nullptr, nullptr, nullptr);
+  }  // the queued insert now holds the last reference
+  release = true;
+  blocker.get();
+
+  // The explicit insert waits for the auto-insert to release its lock. The probe thread owns all
+  // it touches (including the stuck worker's pool and layer), so it may be detached on a timeout.
+  struct ProbeState {
+    std::shared_ptr<LinearUVMEmbeddingLayer<IndexT>> layer;
+    thread_pool_ptr_t pool;
+    context_ptr_t ctx;
+    IndexT key{0};
+    std::vector<float> row;
+    std::atomic<bool> done{false};
+  };
+  auto state = std::make_shared<ProbeState>();
+  state->layer = layer;
+  state->pool = pool;
+  state->ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+  state->row.resize(static_cast<size_t>(row_bytes) / sizeof(float));
+  std::thread probe([state] {
+    state->layer->insert(state->ctx, 1, &state->key, row_bytes, row_bytes, state->row.data(), 0);
+    state->done = true;
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (!state->done && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!state->done) {
+    ADD_FAILURE() << "auto-insert task deadlocked destroying its own context";
+    // Leak the probe state (and h_table, read by the stuck insert) so teardown doesn't hang on them.
+    probe.detach();
+    new auto(state);
+    return;
+  }
+  probe.join();
+  state.reset();
+  layer.reset();
+  gpu_tab.reset();
+  pool.reset();
+  NVE_CHECK_(cudaFreeHost(h_table));
 }
 
 }  // namespace nve

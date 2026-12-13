@@ -25,6 +25,8 @@
 #include "include/memblock.hpp"
 #include "cuda_ops/cuda_common.h"
 #ifdef NVE_WITH_TORCH_BINDINGS
+#include "python/pynve/torch_bindings/nve_collection.hpp"
+#include "python/pynve/torch_bindings/nve_collection_config.hpp"
 #include "python/pynve/torch_bindings/nve_registry.hpp"
 #endif
 #include "third_party/pybind11/include/pybind11/stl.h"
@@ -62,9 +64,11 @@ namespace nve {
         table->insert_keys_from_tensor_file(keys_reader, values_reader, batch_size);
     }
 
-    py::capsule get_dl_tensor(std::shared_ptr<LinearUVMEmbedding<IndexT>> layer, nve::DataType_t dtype)
+    // DLPack view of a memblock-backed layer's table (LinearUVM, GPU or Host layer).
+    template <typename LayerT>
+    py::capsule get_dl_tensor(std::shared_ptr<LayerT> layer)
     {
-        DLManagedTensor* p = layer->create_dlpack_tensor(dtype);
+        DLManagedTensor* p = layer->create_dlpack_tensor();
         return py::capsule(p, "dltensor", [](PyObject* capsule) {
             const char* name = PyCapsule_GetName(capsule);
             if (!name || std::strcmp(name, "dltensor") != 0) {
@@ -78,6 +82,15 @@ namespace nve {
                 managed->deleter(managed);
             }
         });
+    }
+
+    // Two-argument form kept for existing callers; dtype must be the layer's own.
+    template <typename LayerT>
+    py::capsule get_dl_tensor_typed(std::shared_ptr<LayerT> layer, nve::DataType_t dtype)
+    {
+        NVE_CHECK_ARG_(dtype == layer->get_data_type(), "get_dl_tensor: dtype ", dtype,
+                       " doesn't match layer data type ", layer->get_data_type());
+        return get_dl_tensor(std::move(layer));
     }
 
     void write_tensor_to_stream(std::shared_ptr<LinearUVMEmbedding<IndexT>> layer, py::object stream, uint64_t name)
@@ -151,7 +164,7 @@ PYBIND11_MODULE(nve, m) {
         .def("get_embedding_dim", &NVEmbedBinding<IndexT>::get_embedding_dim)
         .def("get_data_type", &NVEmbedBinding<IndexT>::get_data_type)
         .def("get_output_data_type", &NVEmbedBinding<IndexT>::get_output_data_type)
-        .def(py::init<int, size_t, nve::DataType_t, EmbedLayerConfig>())
+        // No py::init: only the derived layers create the embedding layer every method uses.
         .def("lookup", &NVEmbedBinding<IndexT>::lookup, py::call_guard<py::gil_scoped_release>())
         .def("lookup_with_pooling", &NVEmbedBinding<IndexT>::lookup_with_pooling, py::call_guard<py::gil_scoped_release>())
         .def("accumulate", &NVEmbedBinding<IndexT>::accumulate, py::call_guard<py::gil_scoped_release>())
@@ -190,6 +203,7 @@ PYBIND11_MODULE(nve, m) {
         .def_readwrite("default_row_index", &EmbedLayerConfig::default_row_index)
         .def_readwrite("default_embedding", &EmbedLayerConfig::default_embedding)
         .def_readwrite("disable_threadpool", &EmbedLayerConfig::disable_threadpool)
+        .def_readwrite("bounds_check_mode", &EmbedLayerConfig::bounds_check_mode)
         .def("to_json", [](const EmbedLayerConfig& c) {
             return nlohmann::json(c).dump();
         }, "Serialize the config to a JSON string.");
@@ -235,14 +249,25 @@ PYBIND11_MODULE(nve, m) {
         .value("QInt8RowwiseF16", DataType_t::QInt8RowwiseF16)
         .value("QUint8RowwiseF32", DataType_t::QUint8RowwiseF32)
         .value("QUint8RowwiseF16", DataType_t::QUint8RowwiseF16)
+        .value("QInt4Group32F16", DataType_t::QInt4Group32F16)
+        .value("QInt4Group32F32", DataType_t::QInt4Group32F32)
+        .value("QInt4Group16F16", DataType_t::QInt4Group16F16)
+        .value("QInt4Group16F32", DataType_t::QInt4Group16F32)
         .export_values();
 
     m.def("is_quant_rowwise", &nve::is_quant_rowwise, py::arg("dtype"));
     m.def("quant_rowwise_output_dtype", &nve::quant_rowwise_output_dtype, py::arg("dtype"));
     m.def("quant_rowwise_meta_count", &nve::quant_rowwise_meta_count, py::arg("dtype"),
           "Trailing per-row parameters: 1 (scale) for QInt8, 2 (scale, offset) for QUint8.");
+    m.def("is_quant_int4_group", &nve::is_quant_int4_group, py::arg("dtype"));
+    m.def("quant_int4_group_size", &nve::quant_int4_group_size, py::arg("dtype"),
+          "Values that share one scale in a group-wise 4-bit row.");
+    m.def("is_quantized", &nve::is_quantized, py::arg("dtype"));
+    m.def("quantized_output_dtype", &nve::quantized_output_dtype, py::arg("dtype"));
     m.def("row_size_in_bytes", &nve::row_size_in_bytes, py::arg("dtype"), py::arg("num_elements"),
           "Stored bytes for one row of num_elements values, including rowwise-quant metadata.");
+    m.def("row_num_elements", &nve::row_num_elements, py::arg("dtype"), py::arg("row_bytes"),
+          "Logical value elements in one complete stored row, excluding quantization metadata.");
     m.def("dtype_to_string", [](DataType_t dtype) { return std::string(to_string(dtype)); },
           py::arg("dtype"), "Canonical NVE name of a dtype, e.g. 'float32' or 'qint8_rowwise_f32'.");
     m.def("dtype_from_string", [](const std::string& name) { return nlohmann::json(name).get<DataType_t>(); },
@@ -289,13 +314,17 @@ PYBIND11_MODULE(nve, m) {
         }, py::arg("src"),
         "Copy a buffer-protocol object (numpy array, bytes, ...) into the memblock, bounds-checked.");
 
+    // device_ids: devices the block was allocated on or bound to; empty means host-only.
+    // Only the memblock types that export can rebuild (Linear, NVL, Managed, Host) have it.
     py::class_<LinearMemBlock, MemBlock, std::shared_ptr<LinearMemBlock>>(m, "LinearMemBlock")
         .def(py::init<size_t, size_t, nve::DataType_t, int>(),
              py::arg("row_size"), py::arg("num_embeddings"), py::arg("dtype"),
-             py::arg("device_id") = -1);
+             py::arg("device_id") = -1)
+        .def_property_readonly("device_ids", &LinearMemBlock::get_device_ids);
 
     py::class_<NVLMemBlock, MemBlock, std::shared_ptr<NVLMemBlock>>(m, "NVLMemBlock")
-        .def(py::init<size_t, size_t, nve::DataType_t, std::vector<int>>());
+        .def(py::init<size_t, size_t, nve::DataType_t, std::vector<int>>())
+        .def_property_readonly("device_ids", &NVLMemBlock::get_device_ids);
 
     py::class_<MPIMemBlock, MemBlock, std::shared_ptr<MPIMemBlock>>(m, "MPIMemBlock")
         .def(py::init<size_t, size_t, nve::DataType_t, std::vector<size_t>, std::vector<int>>(),
@@ -316,11 +345,27 @@ PYBIND11_MODULE(nve, m) {
         .def(py::init<uint64_t, size_t>(), py::arg("ptr"), py::arg("size"));
 
     py::class_<ManagedMemBlock, MemBlock, std::shared_ptr<ManagedMemBlock>>(m, "ManagedMemBlock")
-        .def(py::init<size_t, size_t, nve::DataType_t, std::vector<int>>());
+        .def(py::init<size_t, size_t, nve::DataType_t, std::vector<int>>())
+        .def_property_readonly("device_ids", &ManagedMemBlock::get_device_ids);
 
     py::class_<HostMemBlock, MemBlock, std::shared_ptr<HostMemBlock>>(m, "HostMemBlock")
         .def(py::init<size_t, size_t, nve::DataType_t>(),
-             py::arg("row_size"), py::arg("num_embeddings"), py::arg("dtype"));
+             py::arg("row_size"), py::arg("num_embeddings"), py::arg("dtype"))
+        .def_property_readonly("device_ids", &HostMemBlock::get_device_ids);
+
+    m.def("pointer_location", [](uint64_t ptr) -> std::pair<std::string, int> {
+            // Without a driver nothing can be device or managed memory; don't query.
+            if (!driver_available()) return {"unknown", -1};
+            const auto [type, device] = nve::pointer_memory_location(reinterpret_cast<const void*>(ptr));
+            switch (type) {
+                case cudaMemoryTypeDevice:  return {"device", device};
+                case cudaMemoryTypeHost:    return {"host", -1};
+                case cudaMemoryTypeManaged: return {"managed", -1};
+                default:                    return {"unknown", -1};
+            }
+          }, py::arg("ptr"),
+          "Where ptr lives: ('device', gpu), ('host', -1) for pinned host memory, "
+          "('managed', -1), or ('unknown', -1) for pageable memory, a failed query or no CUDA driver.");
 
     m.def("resolve_memblock_devices",
           &nve::resolve_memblock_devices,
@@ -393,7 +438,12 @@ PYBIND11_MODULE(nve, m) {
         .def("broadcast", &DistributedEnv::broadcast)
         .def("all_gather", &DistributedEnv::all_gather);
 
-    m.def("get_dl_tensor", &get_dl_tensor);
+    m.def("get_dl_tensor", &get_dl_tensor<LinearUVMEmbedding<IndexT>>);
+    m.def("get_dl_tensor", &get_dl_tensor<GPUEmbedding<IndexT>>);
+    m.def("get_dl_tensor", &get_dl_tensor<HostEmbedding<IndexT>>);
+    m.def("get_dl_tensor", &get_dl_tensor_typed<LinearUVMEmbedding<IndexT>>);
+    m.def("get_dl_tensor", &get_dl_tensor_typed<GPUEmbedding<IndexT>>);
+    m.def("get_dl_tensor", &get_dl_tensor_typed<HostEmbedding<IndexT>>);
     m.def("write_tensor_to_stream",
           static_cast<void(*)(std::shared_ptr<LinearUVMEmbedding<IndexT>>, py::object, uint64_t)>(&write_tensor_to_stream));
     m.def("write_tensor_to_stream",
@@ -424,6 +474,25 @@ PYBIND11_MODULE(nve, m) {
             NVELayerRegistry::instance().unregister_binding(
                 reinterpret_cast<const void*>(marker_ptr));
         }, py::arg("marker_ptr"));
+    // Collections run their tables' lookups concurrently behind nve_ops::collection_lookup*.
+    // feature_tables[f] is the index (into `tables`) of the table that looks up feature f.
+    // config_json is the collection config dict as JSON (see CollectionConfig).
+    m.def("register_collection_for_torch",
+        [](int64_t marker_ptr, std::vector<std::shared_ptr<NVEmbedBinding<int64_t>>> tables,
+           std::vector<int64_t> feature_tables, const std::string& config_json) {
+            auto collection = std::make_shared<NVEmbeddingCollectionBinding>(
+                std::move(tables), std::move(feature_tables),
+                collection_config_from_json(nlohmann::json::parse(config_json)));
+            NVELayerRegistry::instance().register_collection(
+                reinterpret_cast<const void*>(marker_ptr), std::move(collection));
+        }, py::arg("marker_ptr"), py::arg("tables"), py::arg("feature_tables"),
+        py::arg("config_json") = "{}");
+    // Releases the GIL: teardown joins the collection's workers, which may be inside a table.
+    m.def("unregister_collection_from_torch",
+        [](int64_t marker_ptr) {
+            NVELayerRegistry::instance().unregister_collection(
+                reinterpret_cast<const void*>(marker_ptr));
+        }, py::arg("marker_ptr"), py::call_guard<py::gil_scoped_release>());
 #endif
 }
 

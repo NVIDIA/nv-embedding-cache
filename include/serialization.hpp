@@ -115,8 +115,13 @@ struct TensorWrapper {
 
 using MagicNumberType = uint32_t;
 
+// Reads and writes tensors in host, pinned, managed or device memory. Device tensors are
+// staged through a host buffer of at most DEVICE_STAGING_BYTES, so the layer that owns a
+// shared memblock doesn't matter.
 class TensorFileFormat {
 public:
+    static constexpr size_t DEVICE_STAGING_BYTES = size_t{64} << 20;
+
     void write_table_file_header(StreamWrapperBase& stream);
     bool verify_table_header(StreamWrapperBase& stream);
     void write_tensor_to_stream(StreamWrapperBase& stream, uint64_t name, const TensorWrapper& tensor);

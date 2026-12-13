@@ -24,6 +24,7 @@
 #include <json_support.hpp>
 #include <numeric>
 #include <redis_cluster_table.hpp>
+#include <string>
 #include <vector>
 
 using namespace nve;
@@ -511,6 +512,53 @@ TEST(redis_plugin, cluster_meta_does_not_clobber_values) {
     tab->clear(ctx);
     ASSERT_EQ(tab->size(ctx), 0);
   }
+}
+
+// Pipelined writes must surface error replies. redis++ only raises an error when its reply is read,
+// so insert (which read only the final HLEN) and erase (which read nothing) used to drop them. A plain
+// string stored under the partition's metadata hash makes HSETNX/HDEL on it fail with WRONGTYPE.
+// Skips when no Redis cluster is reachable.
+TEST(redis_plugin, cluster_pipeline_errors_are_reported) {
+  using key_type = int64_t;
+
+  RedisClusterTableFactoryConfig fac_conf;
+  fac_conf.address = "localhost:7000";
+  RedisClusterTableFactory fac{fac_conf};
+
+  const int64_t max_value_size{16};
+  const int64_t n{64};
+  std::vector<key_type> keys(to_uint(n));
+  std::iota(keys.begin(), keys.end(), key_type{1});
+  std::vector<char> values(to_uint(n * max_value_size), 'x');
+
+  const table_id_t table_id{97};
+  const nlohmann::json table_conf{{"key_size", sizeof(key_type)},
+                                  {"max_value_size", max_value_size},
+                                  {"value_dtype", "float32"},
+                                  {"num_partitions", 1},
+                                  {"overflow_policy", {{"handler", "evict_lru"}}}};
+  host_table_ptr_t tab{std::dynamic_pointer_cast<HostTableLike>(fac.produce(table_id, table_conf))};
+  auto ctx = tab->create_execution_context(0, 0, nullptr, nullptr);
+  try {
+    tab->clear(ctx);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "No Redis cluster reachable at localhost:7000: " << e.what();
+  }
+
+  sw::redis::RedisCluster raw{"tcp://127.0.0.1:7000"};
+  const std::string m_key{"nv_nve_table{" + std::to_string(table_id) + "/0}m"};
+  raw.set(m_key, "not a hash");
+
+  auto keys_bw{std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys.data(),
+                                                           keys.size() * sizeof(key_type))};
+  EXPECT_ANY_THROW(tab->insert(ctx, n, keys_bw, max_value_size, max_value_size,
+                               std::make_shared<BufferWrapper<const void>>(ctx, "values", values.data(),
+                                                                           values.size())));
+  EXPECT_ANY_THROW(tab->erase(ctx, n, keys_bw));
+
+  raw.del(m_key);
+  tab->clear(ctx);
+  ASSERT_EQ(tab->size(ctx), 0);
 }
 
 // get_keys() scans in `max_batch_size` batches (HSCAN in hash mode, SCAN in string mode): a small batch size

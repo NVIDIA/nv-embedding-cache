@@ -22,6 +22,7 @@
 #include "include/host_embedding_layer.hpp"
 #include "include/linear_embedding_layer.hpp"
 #include "include/gpu_embedding_layer.hpp"
+#include "include/offset_checker.hpp"
 #include "include/execution_context.hpp"
 #include "include/gpu_table.hpp"
 #include "include/host_table.hpp"
@@ -61,6 +62,30 @@ public:
     // Dtype of lookup outputs: the storage dtype, or the dequantized float type for quantized storage.
     nve::DataType_t get_output_data_type() const { return output_dtype_; }
 
+    // CUDA device of the layer, or -1 for a host-only layer.
+    int get_device_id() const { return device_id_; }
+
+    // True if lookups only enqueue work on the stream and never wait on the host for it.
+    bool lookup_is_async() const { return layer_is_async() && !offset_checker_.enabled(); }
+
+    // Waits for and drops the execution context created for `stream_`, if any. Used by callers that
+    // own private streams (e.g. collection bindings) before they destroy those streams.
+    void release_exec_context(uint64_t stream_)
+    {
+        std::shared_ptr<nve::ExecutionContext> ctx;
+        {
+            std::lock_guard lock(stream_ctx_map_mutex_);
+            auto it = stream_ctx_map_.find(reinterpret_cast<cudaStream_t>(stream_));
+            if (it == stream_ctx_map_.end()) {
+                return;
+            }
+            ctx = std::move(it->second);
+            stream_ctx_map_.erase(it);
+        }
+        ScopedDevice scope_device(device_id_);
+        ctx->wait();
+    }
+
     void lookup(size_t num_keys, uintptr_t keys, uintptr_t output, uint64_t stream_)
     {
         float hitrates[3] = {0};
@@ -71,7 +96,7 @@ public:
         dequant_params.pooling_type = PoolingType_t::Concatenate;
         dequant_params.fixed_hotness = 1;
         dequant_params.output_type = output_dtype_;
-        const bool quantized = is_quant_rowwise(data_type_);
+        const bool quantized = is_quantized(data_type_);
 
         emb_layer_ptr_->lookup(ctx,
                             num_keys,
@@ -95,7 +120,9 @@ public:
         EmbeddingLayerBase::PoolingParams pool_params;
         pool_params.pooling_type = PoolingType_t(pooling_type);
         pool_params.sparse_type = SparseType_t::CSR;
-        pool_params.csr_offsets = reinterpret_cast<const void*>(offsets);
+        pool_params.csr_offsets = check_offsets(ctx, num_keys, num_offsets,
+                                                reinterpret_cast<const IndexT*>(offsets),
+                                                reinterpret_cast<cudaStream_t>(stream_));
         pool_params.num_csr_offsets = num_offsets;
         pool_params.weights = reinterpret_cast<const void*>(weights);
         pool_params.weight_type = DataType_t(weight_data_type);
@@ -177,13 +204,17 @@ public:
     size_t pooling_backprop(size_t num_keys, uintptr_t keys, uintptr_t grads,
                             uintptr_t unique_keys, uintptr_t output_grads,
                             uint32_t pooling_type, uint32_t num_offsets, uintptr_t offsets,
-                            uint64_t /*data_type*/, uintptr_t weights, uint64_t stream_)
+                            uint64_t weights_data_type, uintptr_t weights, uint64_t stream_)
     {
         check_not_quantized("pooling_backprop");
+        // The weights are read as the table element type.
+        NVE_CHECK_ARG_(weights == 0 || static_cast<nve::DataType_t>(weights_data_type) == data_type_,
+                       "pooling_backprop: per_sample_weights dtype must match the table dtype");
         NVE_CHECK_(device_id_ >= 0,
                    "pooling_backprop is not supported on a host-only layer (device_id < 0). "
                    "Gradient computation requires a CUDA device; HostLayer is inference-only.");
         auto stream = reinterpret_cast<cudaStream_t>(stream_);
+        check_backprop_offsets(num_keys, num_offsets, reinterpret_cast<const IndexT*>(offsets), stream);
 
         if (!backprop_runner_) {
             backprop_runner_ = std::make_shared<GradientCalculator<IndexT, MAX_RUN_SIZE>>(allocator_);
@@ -285,15 +316,19 @@ public:
         emb_layer_ptr_->erase(ctx, num_keys, reinterpret_cast<const void*>(keys), table_id);
     }
 
-    NVEmbedBinding(int device_id, size_t row_size, nve::DataType_t dtype, EmbedLayerConfig config) : allocator_(GetDefaultAllocator()), 
+    NVEmbedBinding(int device_id, size_t row_size, nve::DataType_t dtype, EmbedLayerConfig config,
+                   const std::string& layer_name) : allocator_(GetDefaultAllocator()), 
                         d_tmp_device_buf_(allocator_, false),
                         d_tmp_host_buf_(allocator_, true),
                         device_id_(device_id),
-                        data_type_(dtype)
+                        data_type_(dtype),
+                        layer_name_(layer_name),
+                        offset_checker_(nlohmann::json(config.bounds_check_mode).get<nve::BoundsCheckMode>(),
+                                        layer_name)
     {
         embedding_dim_ = static_cast<int64_t>(row_size);
         row_size_in_bytes_ = static_cast<uint64_t>(nve::row_size_in_bytes(dtype, embedding_dim_));
-        output_dtype_ = is_quant_rowwise(dtype) ? quant_rowwise_output_dtype(dtype) : dtype;
+        output_dtype_ = is_quantized(dtype) ? quantized_output_dtype(dtype) : dtype;
         NVE_CHECK_(output_dtype_ == nve::DataType_t::Float32 || output_dtype_ == nve::DataType_t::Float16,
                    "Unsupported layer data type ", dtype,
                    ": expected float32, float16 or a rowwise-quantized type");
@@ -331,6 +366,9 @@ public:
     }
 
 protected:
+    // True for layers whose lookup is pure device work (no host sync, no host-side table).
+    virtual bool layer_is_async() const { return false; }
+
     void release_contexts()
     {
         // Wait for all pending work on the contexts to finish before destroying
@@ -381,7 +419,7 @@ protected:
     {
         const DataType_t table_dtype = table->get_value_type();
         // Quantized rows are only safe in a table that declares its encoding.
-        NVE_CHECK_(table_dtype != DataType_t::Unknown || !is_quant_rowwise(dtype),
+        NVE_CHECK_(table_dtype != DataType_t::Unknown || !is_quantized(dtype),
                    "Quantized layer data type ", dtype, " requires the table to declare its "
                    "value type (e.g. set 'value_dtype' in the table config)");
         NVE_CHECK_(table_dtype == DataType_t::Unknown || table_dtype == dtype,
@@ -391,7 +429,7 @@ protected:
     // Quantized tables are inference-only: gradients and accumulate assume float elements.
     void check_not_quantized(const char* op) const
     {
-        NVE_CHECK_(!is_quant_rowwise(data_type_), op, " is not supported for rowwise-quantized layers (",
+        NVE_CHECK_(!is_quantized(data_type_), op, " is not supported for quantized layers (",
                    data_type_, "); quantized layers are inference-only.");
     }
 
@@ -401,10 +439,52 @@ protected:
         TensorWrapper t;
         t.data = data;
         t.row = num_rows;
-        const bool quantized = is_quant_rowwise(data_type_);
+        const bool quantized = is_quantized(data_type_);
         t.col = quantized ? row_size_in_bytes_ : static_cast<uint64_t>(embedding_dim_);
         t.element_size_in_bytes = quantized ? 1 : static_cast<uint64_t>(dtype_size(data_type_));
         return t;
+    }
+
+    // DLPack view of a memblock-backed table. The tensor holds a reference to mem_block,
+    // so it stays valid after the layer is gone. Quantized rows are exposed as raw bytes:
+    // uint8 [rows, stored_row_bytes].
+    DLManagedTensor* make_dlpack_tensor(const TensorWrapper& table,
+                                        const std::shared_ptr<MemBlock>& mem_block,
+                                        DLDevice device) const
+    {
+        DLDataType dl_dtype;
+        if (is_quantized(data_type_)) {
+            dl_dtype = {kDLUInt, 8, 1};
+        } else if (data_type_ == nve::DataType_t::Float32) {
+            dl_dtype = {kDLFloat, 32, 1};
+        } else if (data_type_ == nve::DataType_t::Float16) {
+            dl_dtype = {kDLFloat, 16, 1};
+        } else if (data_type_ == nve::DataType_t::BFloat) {
+            dl_dtype = {kDLBfloat, 16, 1};
+        } else {
+            NVE_THROW_("DLPack export is not supported for data type ", data_type_);
+        }
+        int64_t* shape = new int64_t[2];
+        shape[0] = static_cast<int64_t>(table.row);
+        shape[1] = static_cast<int64_t>(table.col);
+        DLManagedTensor* dlm_tensor = new DLManagedTensor();
+        dlm_tensor->dl_tensor.data = table.data;
+        dlm_tensor->dl_tensor.device = device;
+        dlm_tensor->dl_tensor.ndim = 2;
+        dlm_tensor->dl_tensor.dtype = dl_dtype;
+        dlm_tensor->dl_tensor.shape = shape;
+        dlm_tensor->dl_tensor.strides = nullptr;
+        dlm_tensor->dl_tensor.byte_offset = 0;
+        dlm_tensor->manager_ctx = new std::shared_ptr<MemBlock>(mem_block);
+        dlm_tensor->deleter = [](DLManagedTensor* dl) {
+            if (!dl) {
+                return;
+            }
+            delete static_cast<std::shared_ptr<MemBlock>*>(dl->manager_ctx);
+            delete[] dl->dl_tensor.shape;
+            delete dl;
+        };
+        return dlm_tensor;
     }
 
 private:
@@ -430,6 +510,77 @@ private:
 protected:
     static constexpr int32_t MAX_RUN_SIZE = 1024;
 
+    bool is_device_pointer(const void* ptr) const
+    {
+        if (device_id_ < 0) {
+            return false;
+        }
+        cudaPointerAttributes attr;
+        NVE_CHECK_(cudaPointerGetAttributes(&attr, ptr));
+        return attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged;
+    }
+
+    // Applies bounds_check_mode to the CSR offsets of a pooled lookup and returns the offsets to pool
+    // from: Fatal throws on a malformed bag, Warning returns a copy clamped to [0, num_keys] owned by
+    // `ctx`.
+    const IndexT* check_offsets(context_ptr_t& ctx, size_t num_keys, size_t num_offsets,
+                                const IndexT* offsets, cudaStream_t stream)
+    {
+        if (!offset_checker_.enabled()) {
+            return offsets;
+        }
+        if (!is_device_pointer(offsets)) {
+            return offset_checker_.check_host<IndexT>(ctx, offsets, static_cast<int64_t>(num_offsets),
+                                                      static_cast<int64_t>(num_keys));
+        }
+        ScopedDevice scope_device(device_id_);
+        return offset_checker_.check_device<IndexT>(ctx, offsets, static_cast<int64_t>(num_offsets),
+                                                    static_cast<int64_t>(num_keys), stream);
+    }
+
+    // Backward maps each key to its bag from the original offsets, which must cover [0, num_keys)
+    // exactly: every bag in range and non-decreasing, offsets[0] == 0 and offsets[num_bags] ==
+    // num_keys. The forward check doesn't cover the endpoints, and 'warning' only recovers the
+    // forward by clamping, so both 'warning' and 'fatal' raise here. 'none' leaves it to the
+    // caller (undefined behaviour otherwise).
+    void check_backprop_offsets(size_t num_keys, size_t num_bags, const IndexT* offsets,
+                                cudaStream_t stream)
+    {
+        if (!offset_checker_.enabled()) {
+            return;
+        }
+        const std::string context = "pooling_backprop on layer '" + layer_name_ + "': ";
+        const char* hint = ". Backward needs well-formed offsets that cover the input exactly";
+        auto ctx = get_exec_context(stream);
+        ScopedDevice scope_device(device_id_);
+        nve::OffsetChecker checker(nve::BoundsCheckMode::Fatal, layer_name_);
+        const auto num_offsets = static_cast<int64_t>(num_bags + 1);
+        const bool on_device = is_device_pointer(offsets);
+        try {
+            if (on_device) {
+                checker.check_device<IndexT>(ctx, offsets, num_offsets, static_cast<int64_t>(num_keys),
+                                             stream);
+            } else {
+                checker.check_host<IndexT>(ctx, offsets, num_offsets, static_cast<int64_t>(num_keys));
+            }
+        } catch (const nve::InvalidArgumentError& e) {
+            NVE_THROW_ARG_(context, e.what(), hint);
+        }
+        IndexT first, last;
+        if (on_device) {
+            NVE_CHECK_(cudaMemcpyAsync(&first, offsets, sizeof(IndexT), cudaMemcpyDefault, stream));
+            NVE_CHECK_(cudaMemcpyAsync(&last, offsets + num_bags, sizeof(IndexT), cudaMemcpyDefault,
+                                       stream));
+            NVE_CHECK_(cudaStreamSynchronize(stream));
+        } else {
+            first = offsets[0];
+            last = offsets[num_bags];
+        }
+        NVE_CHECK_ARG_(first == 0 && static_cast<size_t>(last) == num_keys, context,
+                       "offsets must start at 0 and end at the number of keys (", num_keys,
+                       "), got offsets[0] = ", first, " and offsets[", num_bags, "] = ", last, hint);
+    }
+
     std::shared_ptr<nve::EmbeddingLayerBase> emb_layer_ptr_;
     int64_t embedding_dim_ = 0;          // values per row (logical width)
     uint64_t row_size_in_bytes_ = 0;     // stored row bytes, including quant metadata
@@ -445,6 +596,9 @@ protected:
     std::map<cudaStream_t, std::shared_ptr<nve::ExecutionContext>> stream_ctx_map_;
     cudaStream_t modify_stream_ = 0;
     int device_id_ = -1;
+    // Applies the layer's bounds_check_mode to pooled lookups; the core layers don't check offsets.
+    std::string layer_name_;
+    nve::OffsetChecker offset_checker_;
     int64_t logging_counter_ = 0;
     int64_t logging_interval_ = -1;
     mutable std::mutex stream_ctx_map_mutex_; // mutex to protect the stream_ctx_map_
@@ -465,7 +619,7 @@ public:
                           bool use_private_stream,
                           int device_id,
                           EmbedLayerConfig config) :
-                          NVEmbedBinding<IndexT>(device_id, row_size, dtype, config),
+                          NVEmbedBinding<IndexT>(device_id, row_size, dtype, config, "ps_layer"),
                           use_private_stream_(use_private_stream),
                           ps_table_(nullptr)
     {
@@ -526,6 +680,7 @@ public:
 
     void set_ps_table(std::shared_ptr<nve::Table>& table)
     {
+        NVE_CHECK_(ps_table_ != nullptr, "set_ps_table requires a layer created with a remote table");
         ps_table_->set_table(table);
     }
 
@@ -587,7 +742,7 @@ private:
                         bool use_private_stream, 
                         int device_id,
                         EmbedLayerConfig config) : 
-                        NVEmbedBinding<IndexT>(device_id, row_size, dtype, config), 
+                        NVEmbedBinding<IndexT>(device_id, row_size, dtype, config, "uvm_layer"), 
                         use_private_stream_(use_private_stream),
                         mem_block_(std::move(mem_block))
     {
@@ -635,40 +790,9 @@ private:
         uvm_table_ = this->make_table_wrapper(cfg.uvm_table, num_embeddings);
     }
 
-    // TODO: this is called for hierarchical, need to change
-    DLManagedTensor* create_dlpack_tensor(nve::DataType_t dtype)
+    DLManagedTensor* create_dlpack_tensor()
     {
-        // Allocate and initialize your tensor here
-        // For example, create a 1D tensor with 10 elements
-        int64_t* shape  = new int64_t[2];
-        shape[0] = uvm_table_.row;
-        shape[1] = uvm_table_.col;
-        // Quantized rows are exposed as raw bytes: uint8 [rows, stored_row_bytes].
-        const DLDataType dl_dtype = is_quant_rowwise(dtype)
-            ? DLDataType{kDLUInt, 8, 1}
-            : DLDataType{kDLFloat, static_cast<uint8_t>(dtype == nve::DataType_t::Float32 ? 32 : 16), 1};
-        DLManagedTensor* dlm_tensor = new DLManagedTensor();
-        dlm_tensor->dl_tensor.data = uvm_table_.data;
-        dlm_tensor->dl_tensor.device = {kDLCUDA, this->device_id_};
-        dlm_tensor->dl_tensor.ndim = 2;
-        dlm_tensor->dl_tensor.dtype = dl_dtype;
-        dlm_tensor->dl_tensor.shape = shape;
-        dlm_tensor->dl_tensor.strides = nullptr;
-        dlm_tensor->dl_tensor.byte_offset = 0;
-       
-        // Set the deleter function
-        dlm_tensor->deleter =  [](DLManagedTensor* dl) {
-           
-            if (!dl) {
-                return;
-            }
-            if (dl->dl_tensor.shape) {
-                delete[] dl->dl_tensor.shape;
-            }
-            delete dl;
-        };
-
-        return dlm_tensor;
+        return this->make_dlpack_tensor(uvm_table_, mem_block_, {kDLCUDA, this->device_id_});
     }
 
     void write_tensor_to_stream(nve::StreamWrapperBase& stream, uint64_t name)
@@ -716,7 +840,7 @@ private:
                 std::shared_ptr<MemBlock> mem_block,
                 int device_id,
                 EmbedLayerConfig config) :
-                NVEmbedBinding<IndexT>(device_id, row_size, dtype, config),
+                NVEmbedBinding<IndexT>(device_id, row_size, dtype, config, "gpu_layer"),
                 num_embeddings_(num_embeddings),
                 mem_block_(std::move(mem_block))
     {
@@ -736,28 +860,22 @@ private:
         this->emb_layer_ptr_ = std::make_shared<layer_type>(layer_cfg, nullptr /* using default allocator for device 0*/);
     }
 
+    DLManagedTensor* create_dlpack_tensor()
+    {
+        return this->make_dlpack_tensor(gpu_table_, mem_block_, {kDLCUDA, this->device_id_});
+    }
+
     void write_tensor_to_stream(nve::StreamWrapperBase& stream, uint64_t name)
     {
-        ScopedDevice scope_device(this->device_id_);
-        const size_t sz = gpu_table_.row * gpu_table_.col * gpu_table_.element_size_in_bytes;
-        std::vector<uint8_t> host_buf(sz);
-        NVE_CHECK_(cudaMemcpy(host_buf.data(), gpu_table_.data, sz, cudaMemcpyDeviceToHost));
-        TensorWrapper host_view = gpu_table_;
-        host_view.data = host_buf.data();
+        // TensorFileFormat stages device memory through the host itself.
         nve::TensorFileFormat writer;
-        writer.write_tensor_to_stream(stream, name, host_view);
+        writer.write_tensor_to_stream(stream, name, gpu_table_);
     }
 
     void load_tensor_from_stream(nve::StreamWrapperBase& stream, uint64_t name)
     {
-        ScopedDevice scope_device(this->device_id_);
-        const size_t sz = gpu_table_.row * gpu_table_.col * gpu_table_.element_size_in_bytes;
-        std::vector<uint8_t> host_buf(sz);
-        TensorWrapper host_view = gpu_table_;
-        host_view.data = host_buf.data();
         nve::TensorFileFormat reader;
-        reader.load_tensor_from_stream(stream, name, host_view);
-        NVE_CHECK_(cudaMemcpy(gpu_table_.data, host_buf.data(), sz, cudaMemcpyHostToDevice));
+        reader.load_tensor_from_stream(stream, name, gpu_table_);
     }
 
     ~GPUEmbedding()
@@ -765,6 +883,9 @@ private:
         ScopedDevice scope_device(this->device_id_);
         this->release_contexts();
     }
+
+protected:
+    bool layer_is_async() const override { return true; }
 
 private:
     TensorWrapper gpu_table_;
@@ -784,7 +905,7 @@ public:
                   std::shared_ptr<MemBlock> mem_block,
                   int device_id,
                   EmbedLayerConfig config) :
-                  NVEmbedBinding<IndexT>(device_id, row_size, dtype, config),
+                  NVEmbedBinding<IndexT>(device_id, row_size, dtype, config, "host_layer"),
                   num_embeddings_(num_embeddings),
                   mem_block_(std::move(mem_block))
     {
@@ -808,7 +929,7 @@ public:
                   table_ptr_t table,
                   int device_id,
                   EmbedLayerConfig config) :
-                  NVEmbedBinding<IndexT>(device_id, row_size, dtype, config)
+                  NVEmbedBinding<IndexT>(device_id, row_size, dtype, config, "host_layer")
     {
         NVE_CHECK_(table != nullptr, "table must not be null");
         this->check_table_value_type(table, dtype);
@@ -822,6 +943,12 @@ public:
         ScopedDevice scope_device(this->device_id_);
         create_layer(std::move(table), config);
         table_backed_ = true;
+    }
+
+    DLManagedTensor* create_dlpack_tensor()
+    {
+        check_linear_storage("create_dlpack_tensor");
+        return this->make_dlpack_tensor(host_table_, mem_block_, {kDLCPU, 0});
     }
 
     void write_tensor_to_stream(nve::StreamWrapperBase& stream, uint64_t name)

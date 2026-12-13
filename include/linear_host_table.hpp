@@ -107,6 +107,7 @@ public:
     NVE_CHECK_(keys_buf != nullptr, "Invalid keys");
     NVE_CHECK_(values_buf != nullptr, "Invalid values");
     NVE_CHECK_(num_keys > 0, "Invalid number of keys");
+    NVE_CHECK_ARG_(value_stride >= config_.max_value_size, "Value stride is smaller than the row size");
     const auto* typed_keys = reinterpret_cast<const key_type*>(keys_buf);
     const int64_t num_threads{num_threads_for(ctx, num_keys)};
 
@@ -144,6 +145,7 @@ public:
     NVE_CHECK_(keys_buf != nullptr, "Invalid keys");
     NVE_CHECK_(values_buf != nullptr, "Invalid values");
     NVE_CHECK_(value_size == config_.max_value_size, "Invalid value size");
+    NVE_CHECK_ARG_(value_stride >= value_size, "Value stride is smaller than the value size");
     NVE_CHECK_(num_keys > 0, "Invalid number of keys");
     const auto* typed_keys = reinterpret_cast<const key_type*>(keys_buf);
     const auto* typed_values = reinterpret_cast<const int8_t*>(values_buf);
@@ -174,6 +176,7 @@ public:
     NVE_CHECK_(keys_buf != nullptr, "Invalid keys");
     NVE_CHECK_(updates_buf != nullptr, "Invalid updates");
     NVE_CHECK_(update_size == config_.max_value_size, "Invalid update size");
+    NVE_CHECK_ARG_(update_stride >= update_size, "Update stride is smaller than the update size");
     NVE_CHECK_(num_keys > 0, "Invalid number of keys");
     NVE_CHECK_(config_.value_dtype == DataType_t::Float32, "Unsupported value type");
     const auto* typed_keys = reinterpret_cast<const key_type*>(keys_buf);

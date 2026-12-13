@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include <common.hpp>
+#include <cuda_ops/cuda_common.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -53,10 +54,18 @@ struct ProcessResult {
   std::string output;
 };
 
-ProcessResult run_benchmark(const std::vector<std::string>& arguments) {
+// hide_gpus: run the benchmark with CUDA_VISIBLE_DEVICES empty, as on a system without a GPU.
+ProcessResult run_benchmark(const std::vector<std::string>& arguments, bool hide_gpus = false) {
   std::vector<char*> argv{const_cast<char*>(NVE_SINGLE_LAYER_BENCH_PATH)};
   for (const auto& arg : arguments) argv.push_back(const_cast<char*>(arg.c_str()));
   argv.push_back(nullptr);
+  std::string hidden_gpus = "CUDA_VISIBLE_DEVICES=";
+  std::vector<char*> envp;
+  for (char** e = environ; *e != nullptr; ++e) {
+    if (!hide_gpus || std::string(*e).rfind(hidden_gpus, 0) != 0) envp.push_back(*e);
+  }
+  if (hide_gpus) envp.push_back(hidden_gpus.data());
+  envp.push_back(nullptr);
 
   int pipe_fds[2];
   NVE_CHECK_(::pipe(pipe_fds) == 0, "pipe failed");
@@ -73,7 +82,7 @@ ProcessResult run_benchmark(const std::vector<std::string>& arguments) {
     ::dup2(pipe_fds[1], STDERR_FILENO);
     ::close(pipe_fds[1]);
     ::alarm(30);
-    ::execv(argv[0], argv.data());
+    ::execve(argv[0], argv.data(), envp.data());
     ::_exit(127);
   }
 
@@ -115,6 +124,7 @@ struct Scenario {
   const char* host_table;
   const char* remote_table;
   const char* description;
+  std::vector<std::string> extra_args = {};
 };
 
 std::vector<Scenario> scenarios() {
@@ -123,6 +133,12 @@ std::vector<Scenario> scenarios() {
       {"LinearUvm", "linear_uvm", "nvhm", "none", "Layer: linear_uvm layer, GPU cache"},
       {"HierarchicalLinearFile", "hierarchical", "linear_file", "none",
        "Layer: hierarchical layer, GPU cache + linear_file"},
+      {"HostThreadPool", "host", "none", "none",
+       "Layer: host layer, LinearHostTable over a HostMemBlock (host memory), lookups on the thread pool",
+       {"--task_size_threshold", "64"}},
+      {"HostInline", "host", "none", "none",
+       "Layer: host layer, LinearHostTable over a HostMemBlock (host memory), lookups on the calling thread",
+       {"--disable_threadpool"}},
   };
 #ifdef NVE_HAVE_NVHM
   result.push_back({"HierarchicalNvhm", "hierarchical", "nvhm", "none",
@@ -137,24 +153,30 @@ std::vector<Scenario> scenarios() {
   return result;
 }
 
+bool is_host_layer(const Scenario& scenario) { return std::string(scenario.layer) == "host"; }
+
+// The host layer runs without a CUDA device; every other layer needs one.
 class SingleLayerBenchRun : public ::testing::TestWithParam<Scenario> {
  protected:
   void SetUp() override {
-    int device_count = 0;
-    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
-      GTEST_SKIP() << "CUDA device unavailable";
-    }
+    if (!is_host_layer(GetParam()) && !::driver_available()) GTEST_SKIP() << "CUDA device unavailable";
   }
 };
 
+// The host layer has no GPU cache or host/remote tiers, so it takes no tier flags.
 std::vector<std::string> small_run_args(const Scenario& scenario, const TempDir& dir) {
-  return {"--layer", scenario.layer, "--host_table", scenario.host_table,
-          "--remote_table", scenario.remote_table,
-          "--embedding_dim", "5", "--num_table_rows", "8192",
-          "--batch", "1", "--hotness", "256", "--alpha", "0.95",
-          "--load_factor", "0.2", "--num_steps", "3", "--num_warmup_steps", "2",
-          "--latency_steps", "2", "--file_threads", "8", "--rocksdb_threads", "2",
-          "--file_dir", dir.path};
+  std::vector<std::string> args = {"--layer", scenario.layer,
+                                   "--embedding_dim", "5", "--num_table_rows", "8192",
+                                   "--batch", "1", "--hotness", "256", "--alpha", "0.95",
+                                   "--num_steps", "3", "--num_warmup_steps", "2",
+                                   "--latency_steps", "2", "--file_threads", "8", "--rocksdb_threads", "2",
+                                   "--file_dir", dir.path};
+  if (!is_host_layer(scenario)) {
+    args.insert(args.end(), {"--host_table", scenario.host_table, "--remote_table", scenario.remote_table,
+                             "--load_factor", "0.2"});
+  }
+  args.insert(args.end(), scenario.extra_args.begin(), scenario.extra_args.end());
+  return args;
 }
 
 TEST_P(SingleLayerBenchRun, SmallRun) {
@@ -273,6 +295,38 @@ TEST_P(SingleLayerBenchRun, DumpAndLoadHierarchicalTables) {
     EXPECT_FALSE(dumped_rows.empty()) << dumped.output;
     EXPECT_EQ(dumped_rows.substr(dumped_rows.find(' ')), loaded_rows.substr(loaded_rows.find(' '))) << loaded.output;
   }
+}
+
+// The host scenarios run with these flags; every other layer ignores them with a notice.
+TEST_P(SingleLayerBenchRun, HostFlagsOnOtherLayers) {
+  const auto& scenario = GetParam();
+  if (is_host_layer(scenario)) GTEST_SKIP() << "Host scenarios set the host flags";
+  TempDir dir;
+  auto args = small_run_args(scenario, dir);
+  args.insert(args.end(), {"--disable_threadpool", "--task_size_threshold", "64"});
+  const auto result = run_benchmark(args);
+  ASSERT_TRUE(WIFEXITED(result.status)) << result.output;
+  ASSERT_EQ(WEXITSTATUS(result.status), 0) << result.output;
+  EXPECT_NE(result.output.find("--disable_threadpool ignored"), std::string::npos) << result.output;
+  EXPECT_NE(result.output.find("--task_size_threshold ignored"), std::string::npos) << result.output;
+}
+
+// Hidden GPUs: the host layer runs without CUDA on pageable buffers, every other layer refuses to start.
+TEST_P(SingleLayerBenchRun, WithoutGpu) {
+  const auto& scenario = GetParam();
+  TempDir dir;
+  const auto result = run_benchmark(small_run_args(scenario, dir), /*hide_gpus=*/true);
+  ASSERT_TRUE(WIFEXITED(result.status)) << result.output;
+  if (!is_host_layer(scenario)) {
+    EXPECT_EQ(WEXITSTATUS(result.status), 1) << result.output;
+    EXPECT_NE(result.output.find("needs a CUDA device"), std::string::npos) << result.output;
+    return;
+  }
+  ASSERT_EQ(WEXITSTATUS(result.status), 0) << result.output;
+  EXPECT_NE(result.output.find("No CUDA device"), std::string::npos) << result.output;
+  EXPECT_NE(result.output.find(scenario.description), std::string::npos) << result.output;
+  EXPECT_NE(result.output.find("keys on host (pageable)"), std::string::npos) << result.output;
+  EXPECT_NE(result.output.find("Latency"), std::string::npos) << result.output;
 }
 
 INSTANTIATE_TEST_SUITE_P(LayersAndTables, SingleLayerBenchRun, ::testing::ValuesIn(scenarios()),

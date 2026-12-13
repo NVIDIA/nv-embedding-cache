@@ -25,7 +25,9 @@
 #include <cstring>
 #include <thread>
 #include <cuda_support.hpp>
+#include "cuda_ops/cuda_common.h"  // ScopedDevice
 #include <gpu_table.hpp>
+#include <memblock.hpp>
 #include <default_allocator.hpp>
 #include <numeric>
 #include <random>
@@ -887,6 +889,102 @@ TEST(GpuTableOutOfRangeKeys, RejectsUvmTableWithoutNumRows) {
   EXPECT_THROW(std::make_shared<GpuTable<int64_t>>(cfg), nve::Exception);
 }
 
+// A rejected update_accumulate must throw before touching the cache. Otherwise cached rows keep the
+// update while UVM rows don't, and a retry applies it to cached rows twice. A dtype mismatch must be
+// rejected even without a UVM update: the cache kernel would read the fp32 rows as fp16.
+struct RejectedAccumulateCase {
+  bool uvm_cpu_accumulate;
+  int64_t stride_padding;  // bytes past the row size
+  DataType_t update_dtype;  // the table is Float32
+  bool disable_uvm_update = false;  // cache-only accumulate, like a hierarchical layer's GPU table
+};
+class GpuTableRejectedAccumulate : public testing::TestWithParam<RejectedAccumulateCase> {};
+
+TEST_P(GpuTableRejectedAccumulate, LeavesCacheUnchanged) {
+  using KeyType = int64_t;
+  const auto param = GetParam();
+  constexpr int64_t row_size = 64;
+  constexpr int64_t num_rows = 128;
+  constexpr size_t n = 16;
+  const size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+  const size_t data_bytes = static_cast<size_t>(row_size) * n;
+
+  float* h_table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&h_table, static_cast<size_t>(num_rows * row_size)));
+  for (size_t i = 0; i < static_cast<size_t>(num_rows) * row_floats; ++i) {
+    h_table[i] = static_cast<float>(i);
+  }
+  const std::vector<float> table(h_table, h_table + static_cast<size_t>(num_rows) * row_floats);
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.uvm_table = h_table;
+  cfg.uvm_num_rows = num_rows;
+  cfg.uvm_cpu_accumulate = param.uvm_cpu_accumulate;
+  cfg.disable_uvm_update = param.disable_uvm_update;
+  GpuTable<KeyType> tab(cfg);
+  auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+  // Cache rows 0..n-1 with their UVM values.
+  std::vector<KeyType> keys(n);
+  std::iota(keys.begin(), keys.end(), KeyType{0});
+  auto allocator = GetDefaultAllocator();
+  void* d_keys = nullptr;
+  void* d_values = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_keys, sizeof(KeyType) * n));
+  NVE_CHECK_(allocator->device_allocate(&d_values, data_bytes));
+  NVE_CHECK_(cudaMemcpy(d_keys, keys.data(), sizeof(KeyType) * n, cudaMemcpyDefault));
+  NVE_CHECK_(cudaMemcpy(d_values, table.data(), data_bytes, cudaMemcpyDefault));
+  const auto keys_bw = [&]() {
+    return std::make_shared<BufferWrapper<const void>>(ctx, "keys", d_keys, sizeof(KeyType) * n);
+  };
+  tab.insert(ctx, n, keys_bw(), row_size, row_size,
+             std::make_shared<BufferWrapper<const void>>(ctx, "values", d_values, data_bytes));
+  ctx->wait();
+
+  const int64_t update_size = row_size;  // passes the row size check; the stride/dtype checks must reject it
+  const int64_t stride = update_size + param.stride_padding;
+  std::vector<uint8_t> updates(static_cast<size_t>(stride) * n, 0x3c);  // nonzero in both fp16 and fp32
+  void* d_updates = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_updates, updates.size()));
+  NVE_CHECK_(cudaMemcpy(d_updates, updates.data(), updates.size(), cudaMemcpyDefault));
+  EXPECT_THROW(tab.update_accumulate(ctx, n, keys_bw(), stride, update_size,
+                                     std::make_shared<BufferWrapper<const void>>(ctx, "updates", d_updates, updates.size()),
+                                     param.update_dtype),
+               nve::Exception);
+  NVE_CHECK_(cudaDeviceSynchronize());
+
+  // Both the cache (find hits it first) and the UVM table still hold the original rows.
+  NVE_CHECK_(cudaMemset(d_values, 0, data_bytes));
+  tab.find(ctx, n, keys_bw(), nullptr, row_size,
+           std::make_shared<BufferWrapper<void>>(ctx, "values", d_values, data_bytes), nullptr);
+  ctx->wait();
+  NVE_CHECK_(cudaDeviceSynchronize());
+  std::vector<float> out(n * row_floats);
+  NVE_CHECK_(cudaMemcpy(out.data(), d_values, data_bytes, cudaMemcpyDefault));
+  for (size_t i = 0; i < out.size(); ++i) {
+    ASSERT_FLOAT_EQ(out[i], table[i]) << "cached row " << i / row_floats << " float " << i % row_floats;
+    ASSERT_FLOAT_EQ(h_table[i], table[i]) << "UVM row " << i / row_floats << " float " << i % row_floats;
+  }
+
+  ctx.reset();
+  allocator->device_free(d_keys);
+  allocator->device_free(d_values);
+  allocator->device_free(d_updates);
+  NVE_CHECK_(cudaFreeHost(h_table));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    UvmPath, GpuTableRejectedAccumulate,
+    testing::Values(RejectedAccumulateCase{true, 16, DataType_t::Float32},     // CPU path: padded updates
+                    RejectedAccumulateCase{true, 0, DataType_t::Float16},      // CPU path: dtype mismatch
+                    RejectedAccumulateCase{false, 0, DataType_t::Float16},     // GPU path: dtype mismatch
+                    RejectedAccumulateCase{false, 0, DataType_t::Float16, true},   // cache only: dtype mismatch
+                    RejectedAccumulateCase{false, 2, DataType_t::Float32}));       // GPU path: stride not whole floats
+
 // ---------------------------------------------------------------------------
 // Rowwise-quantized find_and_dequant / find_and_combine tests (float-scale variants).
 //
@@ -1203,5 +1301,498 @@ TEST_P(GpuTableLargeErase, EraseMoreThanMaxModifySize) {
 // 4096 = 16 full chunks; 4000 = 15 full chunks + a final chunk of 160.
 INSTANTIATE_TEST_SUITE_P(ModifyOnGpu, GpuTableLargeErase,
                          testing::Combine(testing::Bool(), testing::Values(int64_t{4096}, int64_t{4000})));
+
+// A table on a non-current device must allocate its cache there and leave the caller's device
+// unchanged. Needs >= 2 GPUs.
+TEST(GpuTableMultiDevice, CacheAllocatedOnTableDevice) {
+  using KeyType = int64_t;
+  int num_devices = 0;
+  NVE_CHECK_(cudaGetDeviceCount(&num_devices));
+  if (num_devices < 2) {
+    GTEST_SKIP() << "Needs at least 2 GPUs";
+  }
+  const int table_device = num_devices - 1;
+  constexpr int64_t row_size = 128;
+  constexpr int64_t n = 64;
+  constexpr size_t cache_size = 256ull << 20;
+
+  NVE_CHECK_(cudaSetDevice(0));
+  NVE_CHECK_(cudaFree(nullptr));  // create device 0's context before measuring its free memory
+  size_t free_before = 0, free_after = 0, total = 0;
+  NVE_CHECK_(cudaMemGetInfo(&free_before, &total));
+
+  GPUTableConfig cfg;
+  cfg.device_id = table_device;
+  cfg.cache_size = cache_size;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = nullptr;
+  auto tab = std::make_unique<GpuTable<KeyType>>(cfg);
+
+  int current = -1;
+  NVE_CHECK_(cudaGetDevice(&current));
+  EXPECT_EQ(current, 0) << "constructor must restore the caller's device";
+  NVE_CHECK_(cudaMemGetInfo(&free_after, &total));
+  EXPECT_LT(free_before - std::min(free_before, free_after), cache_size / 2)
+      << "cache memory was allocated on the current device instead of device " << table_device;
+
+  // Round trip through the table's own device.
+  std::vector<KeyType> keys(n);
+  std::vector<float> values(static_cast<size_t>(n * row_size) / sizeof(float));
+  for (int64_t i = 0; i < n; ++i) keys[static_cast<size_t>(i)] = i * 3 + 1;
+  for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i);
+  std::vector<float> out(values.size(), 0.0f);
+  {
+    auto ctx = tab->create_execution_context(0, 0, nullptr, nullptr);
+    const size_t bytes = values.size() * sizeof(float);
+    tab->insert(ctx, n, std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys.data(), n * sizeof(KeyType)),
+                row_size, row_size, std::make_shared<BufferWrapper<const void>>(ctx, "values", values.data(), bytes));
+    ctx->wait();
+    auto out_bw = std::make_shared<BufferWrapper<void>>(ctx, "values", out.data(), bytes);
+    tab->find(ctx, n, std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys.data(), n * sizeof(KeyType)),
+              nullptr, row_size, out_bw, nullptr);
+    // find() stages rows in a device buffer: copy them back to `out` on the table's device,
+    // since ctx->wait() on device 0 doesn't sync device 1's default stream.
+    ScopedDevice scope_device(table_device);
+    out_bw->access_buffer(cudaMemoryTypeUnregistered, true /*copy_content*/, ctx->get_lookup_stream());
+  }
+  EXPECT_EQ(out, values);
+  tab.reset();
+  NVE_CHECK_(cudaGetDevice(&current));
+  EXPECT_EQ(current, 0) << "destructor must restore the caller's device";
+}
+
+// find() documents hit_mask and values as optional (NULL = all unresolved / exists check).
+// Param: whether the table is backed by a UVM table.
+class GpuTableOptionalFindArgs : public testing::TestWithParam<bool> {};
+
+TEST_P(GpuTableOptionalFindArgs, NullHitMaskAndValues) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 64;
+  constexpr int64_t num_rows = 128;
+  constexpr size_t n = 8;
+  const bool with_uvm = GetParam();
+  const size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+  const size_t data_bytes = static_cast<size_t>(row_size * n);
+  const size_t hit_mask_bytes = sizeof(bitmask64_t);
+
+  // Row r holds floats r*100 + j, both in the UVM table and in the inserted values.
+  std::vector<float> table(static_cast<size_t>(num_rows) * row_floats);
+  for (size_t i = 0; i < table.size(); ++i) {
+    table[i] = static_cast<float>((i / row_floats) * 100 + i % row_floats);
+  }
+
+  void* h_uvm_table = nullptr;
+  if (with_uvm) {
+    NVE_CHECK_(cudaMallocHost(&h_uvm_table, table.size() * sizeof(float)));
+    std::memcpy(h_uvm_table, table.data(), table.size() * sizeof(float));
+  }
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = h_uvm_table;
+  cfg.uvm_num_rows = with_uvm ? num_rows : 0;
+  GpuTable<KeyType> tab(cfg);
+  auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+  // Keys 0..6 are inserted; key 7 stays missing (on the non-UVM table).
+  const std::vector<KeyType> keys{10, 11, 12, 13, 14, 15, 16, 17};
+  auto allocator = GetDefaultAllocator();
+  void* d_keys = nullptr;
+  void* d_values = nullptr;
+  void* d_hitmask = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_keys, sizeof(KeyType) * keys.size()));
+  NVE_CHECK_(allocator->device_allocate(&d_values, data_bytes));
+  NVE_CHECK_(allocator->device_allocate(&d_hitmask, hit_mask_bytes));
+  NVE_CHECK_(cudaMemcpy(d_keys, keys.data(), sizeof(KeyType) * keys.size(), cudaMemcpyDefault));
+  NVE_CHECK_(cudaMemcpy(d_values, table.data() + static_cast<size_t>(keys[0]) * row_floats, data_bytes, cudaMemcpyDefault));
+
+  auto keys_bw = [&](int64_t count) {
+    return std::make_shared<BufferWrapper<const void>>(
+      ctx, "keys", d_keys, sizeof(KeyType) * static_cast<size_t>(count));
+  };
+  tab.insert(ctx, n - 1, keys_bw(n - 1), row_size, row_size,
+             std::make_shared<BufferWrapper<const void>>(ctx, "values", d_values, data_bytes));
+  ctx->wait();
+
+  auto run_find = [&](bool pass_hit_mask, bool pass_values) {
+    NVE_CHECK_(cudaMemset(d_values, 0, data_bytes));
+    NVE_CHECK_(cudaMemset(d_hitmask, 0, hit_mask_bytes));
+    auto hit_mask_bw = pass_hit_mask ? std::make_shared<BufferWrapper<bitmask64_t>>(
+      ctx, "hit_mask", static_cast<bitmask64_t*>(d_hitmask), hit_mask_bytes) : nullptr;
+    auto values_bw = pass_values ? std::make_shared<BufferWrapper<void>>(
+      ctx, "values", d_values, data_bytes) : nullptr;
+    tab.find(ctx, n, keys_bw(n), std::move(hit_mask_bw), pass_values ? row_size : 0,
+             std::move(values_bw), nullptr);
+    ctx->wait();
+    NVE_CHECK_(cudaDeviceSynchronize());
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  };
+
+  // NULL hit_mask: inserted (or UVM-backed) rows are still returned.
+  run_find(false, true);
+  std::vector<float> out(static_cast<size_t>(n) * row_floats);
+  NVE_CHECK_(cudaMemcpy(out.data(), d_values, data_bytes, cudaMemcpyDefault));
+  const size_t expected_rows = with_uvm ? n : n - 1;
+  for (size_t i = 0; i < expected_rows; ++i) {
+    for (size_t j = 0; j < row_floats; ++j) {
+      ASSERT_FLOAT_EQ(table[static_cast<size_t>(keys[i]) * row_floats + j],
+                      out[static_cast<size_t>(i) * row_floats + j]) << "key " << keys[i];
+    }
+  }
+
+  // NULL values: exists check still fills the hit mask on the non-UVM table.
+  run_find(true, false);
+  if (!with_uvm) {
+    bitmask64_t hitmask = 0;
+    NVE_CHECK_(cudaMemcpy(&hitmask, d_hitmask, hit_mask_bytes, cudaMemcpyDefault));
+    EXPECT_EQ(hitmask, (bitmask64_t{1} << (n - 1)) - 1);
+  }
+
+  run_find(false, false);
+
+  ctx.reset();
+  allocator->device_free(d_keys);
+  allocator->device_free(d_values);
+  allocator->device_free(d_hitmask);
+  if (h_uvm_table) {
+    NVE_CHECK_(cudaFreeHost(h_uvm_table));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Uvm, GpuTableOptionalFindArgs, testing::Bool());
+
+// UVM find with output_stride > row_size: each row lands at i*stride and padding is untouched.
+// Param: kernel_mode_type (1 = LookupUVM, 2 = SortGather, 3 = PipelineGather), output stride in bytes.
+class GpuTableUvmFindStride : public testing::TestWithParam<std::tuple<uint64_t, int64_t>> {};
+
+TEST_P(GpuTableUvmFindStride, RowsPlacedAtStride) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 64;
+  constexpr int64_t num_rows = 128;
+  constexpr size_t n = 8;
+  constexpr uint8_t pad = 0xAB;
+  const auto [mode, stride] = GetParam();
+  const size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+  const size_t out_bytes = static_cast<size_t>(stride) * n;
+
+  void* h_uvm_table = nullptr;
+  NVE_CHECK_(cudaMallocHost(&h_uvm_table, num_rows * row_size));
+  auto* table = static_cast<float*>(h_uvm_table);
+  for (size_t i = 0; i < num_rows * row_floats; ++i) {
+    table[i] = static_cast<float>((i / row_floats) * 100 + i % row_floats);
+  }
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = h_uvm_table;
+  cfg.uvm_num_rows = num_rows;
+  cfg.kernel_mode_type = mode;
+  GpuTable<KeyType> tab(cfg);
+  auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<KeyType> keys{10, 21, 32, 43, 54, 65, 76, 87};
+  auto allocator = GetDefaultAllocator();
+  void* d_keys = nullptr;
+  void* d_values = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_keys, sizeof(KeyType) * n));
+  NVE_CHECK_(allocator->device_allocate(&d_values, out_bytes));
+  NVE_CHECK_(cudaMemcpy(d_keys, keys.data(), sizeof(KeyType) * n, cudaMemcpyDefault));
+
+  // Cache the first half so both cache-hit and UVM rows go through the gather.
+  std::vector<float> cached(n / 2 * row_floats);
+  for (size_t i = 0; i < n / 2; ++i) {
+    std::memcpy(&cached[i * row_floats], &table[static_cast<size_t>(keys[i]) * row_floats], row_size);
+  }
+  NVE_CHECK_(cudaMemcpy(d_values, cached.data(), cached.size() * sizeof(float), cudaMemcpyDefault));
+  tab.insert(ctx, n / 2, std::make_shared<BufferWrapper<const void>>(ctx, "keys", d_keys, sizeof(KeyType) * n / 2),
+             row_size, row_size, std::make_shared<BufferWrapper<const void>>(ctx, "values", d_values, cached.size() * sizeof(float)));
+  ctx->wait();
+
+  NVE_CHECK_(cudaMemset(d_values, pad, out_bytes));
+  tab.find(ctx, n, std::make_shared<BufferWrapper<const void>>(ctx, "keys", d_keys, sizeof(KeyType) * n), nullptr, stride,
+           std::make_shared<BufferWrapper<void>>(ctx, "values", d_values, out_bytes), nullptr);
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint8_t> out(out_bytes);
+  NVE_CHECK_(cudaMemcpy(out.data(), d_values, out_bytes, cudaMemcpyDefault));
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* row = out.data() + i * static_cast<size_t>(stride);
+    EXPECT_EQ(std::memcmp(row, &table[static_cast<size_t>(keys[i]) * row_floats], row_size), 0) << "key " << keys[i];
+    for (int64_t b = row_size; b < stride; ++b) {
+      ASSERT_EQ(row[b], pad) << "padding overwritten after key " << keys[i];
+    }
+  }
+
+  ctx.reset();
+  allocator->device_free(d_keys);
+  allocator->device_free(d_values);
+  NVE_CHECK_(cudaFreeHost(h_uvm_table));
+}
+
+INSTANTIATE_TEST_SUITE_P(Aligned, GpuTableUvmFindStride,
+                         testing::Combine(testing::Values(1, 2, 3), testing::Values(int64_t{96})));
+// A stride that is not 16-byte aligned must drop the gather to a narrower vector width.
+INSTANTIATE_TEST_SUITE_P(Unaligned, GpuTableUvmFindStride,
+                         testing::Combine(testing::Values(1, 2, 3), testing::Values(int64_t{68})));
+
+// Insert and find with a stride that is a multiple of 4 but not 16 must not use 16-byte copies.
+// Param: whether the table is backed by a UVM table (find takes the UVM kernel then).
+class GpuTableUnalignedStride : public testing::TestWithParam<bool> {};
+
+TEST_P(GpuTableUnalignedStride, InsertAndFind) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 64;
+  constexpr int64_t stride = 68;
+  constexpr int64_t num_rows = 128;
+  constexpr size_t n = 8;
+  constexpr uint8_t pad = 0xAB;
+  const bool with_uvm = GetParam();
+  const size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+  const size_t strided_bytes = static_cast<size_t>(stride) * n;
+
+  // Row r holds floats r*100 + j.
+  std::vector<float> table(static_cast<size_t>(num_rows) * row_floats);
+  for (size_t i = 0; i < table.size(); ++i) {
+    table[i] = static_cast<float>((i / row_floats) * 100 + i % row_floats);
+  }
+  void* h_uvm_table = nullptr;
+  if (with_uvm) {
+    NVE_CHECK_(cudaMallocHost(&h_uvm_table, table.size() * sizeof(float)));
+    std::memcpy(h_uvm_table, table.data(), table.size() * sizeof(float));
+  }
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = h_uvm_table;
+  cfg.uvm_num_rows = with_uvm ? num_rows : 0;
+  cfg.kernel_mode_type = 1;  // LookupUVM
+  GpuTable<KeyType> tab(cfg);
+  auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<KeyType> keys{10, 21, 32, 43, 54, 65, 76, 87};
+  std::vector<uint8_t> strided(strided_bytes, pad);
+  for (size_t i = 0; i < n; ++i) {
+    std::memcpy(&strided[i * stride], &table[static_cast<size_t>(keys[i]) * row_floats], row_size);
+  }
+  auto allocator = GetDefaultAllocator();
+  void* d_keys = nullptr;
+  void* d_values = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_keys, sizeof(KeyType) * n));
+  NVE_CHECK_(allocator->device_allocate(&d_values, strided_bytes));
+  NVE_CHECK_(cudaMemcpy(d_keys, keys.data(), sizeof(KeyType) * n, cudaMemcpyDefault));
+  NVE_CHECK_(cudaMemcpy(d_values, strided.data(), strided_bytes, cudaMemcpyDefault));
+  auto keys_bw = [&](size_t count) {
+    return std::make_shared<BufferWrapper<const void>>(ctx, "keys", d_keys, sizeof(KeyType) * count);
+  };
+
+  // Cache the first half from strided rows; the rest come from UVM (or miss without it).
+  tab.insert(ctx, n / 2, keys_bw(n / 2), stride, row_size,
+             std::make_shared<BufferWrapper<const void>>(ctx, "values", d_values, strided_bytes));
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  NVE_CHECK_(cudaMemset(d_values, pad, strided_bytes));
+  tab.find(ctx, n, keys_bw(n), nullptr, stride,
+           std::make_shared<BufferWrapper<void>>(ctx, "values", d_values, strided_bytes), nullptr);
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint8_t> out(strided_bytes);
+  NVE_CHECK_(cudaMemcpy(out.data(), d_values, strided_bytes, cudaMemcpyDefault));
+  const size_t expected_rows = with_uvm ? n : n / 2;
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* row = out.data() + i * stride;
+    if (i < expected_rows) {
+      EXPECT_EQ(std::memcmp(row, &table[static_cast<size_t>(keys[i]) * row_floats], row_size), 0) << "key " << keys[i];
+    }
+    for (int64_t b = row_size; b < stride; ++b) {
+      ASSERT_EQ(row[b], pad) << "padding overwritten after key " << keys[i];
+    }
+  }
+
+  ctx.reset();
+  allocator->device_free(d_keys);
+  allocator->device_free(d_values);
+  if (h_uvm_table) {
+    NVE_CHECK_(cudaFreeHost(h_uvm_table));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Uvm, GpuTableUnalignedStride, testing::Bool());
+
+// find writes a full row per key at value_stride, so a stride below the row size must be rejected
+// rather than overlap rows and run past the caller's buffer. Param: UVM-backed table.
+class GpuTableNarrowStride : public testing::TestWithParam<bool> {};
+
+TEST_P(GpuTableNarrowStride, FindRejectsStrideBelowRowSize) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 128;
+  constexpr int64_t stride = 64;
+  constexpr int64_t num_rows = 64;
+  constexpr size_t n = 8;
+  constexpr uint8_t pad = 0xAB;
+  const bool with_uvm = GetParam();
+  const size_t out_bytes = static_cast<size_t>(stride) * n;
+  const size_t guarded_bytes = out_bytes + row_size;  // guard region right after the output
+
+  std::vector<uint8_t> table(static_cast<size_t>(num_rows * row_size), 0x11);
+  void* h_uvm_table = nullptr;
+  if (with_uvm) {
+    NVE_CHECK_(cudaMallocHost(&h_uvm_table, table.size()));
+    std::memcpy(h_uvm_table, table.data(), table.size());
+  }
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = h_uvm_table;
+  cfg.uvm_num_rows = with_uvm ? num_rows : 0;
+  GpuTable<KeyType> tab(cfg);
+  auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<KeyType> keys{1, 2, 3, 4, 5, 6, 7, 8};
+  auto allocator = GetDefaultAllocator();
+  void* d_keys = nullptr;
+  void* d_rows = nullptr;
+  void* d_values = nullptr;
+  NVE_CHECK_(allocator->device_allocate(&d_keys, sizeof(KeyType) * n));
+  NVE_CHECK_(allocator->device_allocate(&d_rows, n * row_size));
+  NVE_CHECK_(allocator->device_allocate(&d_values, guarded_bytes));
+  NVE_CHECK_(cudaMemcpy(d_keys, keys.data(), sizeof(KeyType) * n, cudaMemcpyDefault));
+  NVE_CHECK_(cudaMemcpy(d_rows, table.data(), n * row_size, cudaMemcpyDefault));
+  auto keys_bw = std::make_shared<BufferWrapper<const void>>(ctx, "keys", d_keys, sizeof(KeyType) * n);
+
+  // Cache every key so the non-UVM lookup writes rows too.
+  tab.insert(ctx, n, keys_bw, row_size, row_size,
+             std::make_shared<BufferWrapper<const void>>(ctx, "values", d_rows, n * row_size));
+  ctx->wait();
+
+  NVE_CHECK_(cudaMemset(d_values, pad, guarded_bytes));
+  EXPECT_THROW(tab.find(ctx, n, keys_bw, nullptr, stride,
+                        std::make_shared<BufferWrapper<void>>(ctx, "values", d_values, out_bytes), nullptr),
+               nve::Exception);
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint8_t> out(guarded_bytes);
+  NVE_CHECK_(cudaMemcpy(out.data(), d_values, guarded_bytes, cudaMemcpyDefault));
+  for (size_t i = out_bytes; i < guarded_bytes; ++i) {
+    ASSERT_EQ(out[i], pad) << "byte " << i - out_bytes << " past the output was written";
+  }
+
+  ctx.reset();
+  allocator->device_free(d_keys);
+  allocator->device_free(d_rows);
+  allocator->device_free(d_values);
+  if (h_uvm_table) {
+    NVE_CHECK_(cudaFreeHost(h_uvm_table));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Uvm, GpuTableNarrowStride, testing::Bool());
+
+// The constructor zeroes the block asynchronously; destroying it right away must not unmap memory
+// the memset is still writing (sticky "illegal memory access").
+TEST(NVLMemBlockAlloc, ImmediateDestroyAfterConstruction) {
+#ifdef NVE_DRIVERLESS_BUILD
+  GTEST_SKIP() << "NVLMemBlock needs CUDA driver support";
+#endif
+  constexpr size_t alloc_size = size_t(2) << 30;  // large enough that the memset outlives the ctor
+  NVE_CHECK_(cudaSetDevice(GT_TEST_DEVICE));
+  size_t free_mem = 0;
+  size_t total = 0;
+  NVE_CHECK_(cudaMemGetInfo(&free_mem, &total));
+  if (free_mem < 2 * alloc_size) {
+    GTEST_SKIP() << "needs " << 2 * alloc_size << " bytes of free GPU memory";
+  }
+  { NVLMemBlock block(alloc_size, std::vector<int>{GT_TEST_DEVICE}); }
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// update_accumulate with the default uvm_cpu_accumulate=true must work when the UVM table is
+// device memory (host threads cannot write it). Pinned host memory is the control.
+enum class UvmStorage { Device, Nvl, PinnedHost };
+class GpuTableUvmAccumulate : public testing::TestWithParam<std::tuple<UvmStorage, int64_t>> {};
+
+TEST_P(GpuTableUvmAccumulate, AccumulatesIntoUvmTable) {
+  using KeyType = int64_t;
+  const auto [storage, num_keys] = GetParam();
+  constexpr int64_t row_size = 64;
+  const size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+  const int64_t num_rows = 2 * num_keys;
+  const size_t table_bytes = static_cast<size_t>(num_rows * row_size);
+
+  void* table = nullptr;
+  std::unique_ptr<NVLMemBlock> nvl;
+  switch (storage) {
+    case UvmStorage::Device:
+      NVE_CHECK_(cudaMalloc(&table, table_bytes));
+      break;
+    case UvmStorage::Nvl:
+#ifdef NVE_DRIVERLESS_BUILD
+      GTEST_SKIP() << "NVLMemBlock needs CUDA driver support";
+#endif
+      nvl = std::make_unique<NVLMemBlock>(table_bytes, std::vector<int>{GT_TEST_DEVICE});
+      table = nvl->get_ptr();
+      break;
+    case UvmStorage::PinnedHost:
+      NVE_CHECK_(cudaMallocHost(&table, table_bytes));
+      break;
+  }
+  std::vector<float> expected(static_cast<size_t>(num_rows) * row_floats);
+  for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<float>(i % 1000);
+  NVE_CHECK_(cudaMemcpy(table, expected.data(), table_bytes, cudaMemcpyDefault));
+
+  GPUTableConfig cfg;
+  cfg.device_id = GT_TEST_DEVICE;
+  cfg.cache_size = 1l << 20;
+  cfg.row_size_in_bytes = row_size;
+  cfg.uvm_table = table;
+  cfg.uvm_num_rows = num_rows;
+  cfg.value_dtype = DataType_t::Float32;
+  ASSERT_TRUE(cfg.uvm_cpu_accumulate);  // exercise the default
+  {
+    GpuTable<KeyType> tab(cfg);
+    auto ctx = tab.create_execution_context(0, 0, nullptr, nullptr);
+
+    // Every other row gets +0.5 per element.
+    std::vector<KeyType> keys(static_cast<size_t>(num_keys));
+    std::vector<float> updates(static_cast<size_t>(num_keys) * row_floats, 0.5f);
+    for (int64_t i = 0; i < num_keys; ++i) {
+      keys[static_cast<size_t>(i)] = 2 * i;
+      for (size_t j = 0; j < row_floats; ++j) expected[static_cast<size_t>(2 * i) * row_floats + j] += 0.5f;
+    }
+    tab.update_accumulate(
+        ctx, num_keys,
+        std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys.data(), keys.size() * sizeof(KeyType)),
+        row_size, row_size,
+        std::make_shared<BufferWrapper<const void>>(ctx, "updates", updates.data(), updates.size() * sizeof(float)),
+        DataType_t::Float32);
+    ctx->wait();
+  }
+  NVE_CHECK_(cudaDeviceSynchronize());
+
+  std::vector<float> result(expected.size());
+  NVE_CHECK_(cudaMemcpy(result.data(), table, table_bytes, cudaMemcpyDefault));
+  for (size_t i = 0; i < result.size(); ++i) {
+    ASSERT_FLOAT_EQ(result[i], expected[i]) << "row " << i / row_floats << " float " << i % row_floats;
+  }
+
+  if (storage == UvmStorage::Device) NVE_CHECK_(cudaFree(table));
+  if (storage == UvmStorage::PinnedHost) NVE_CHECK_(cudaFreeHost(table));
+}
+
+// 64 keys takes the single-copy CPU path, 20000 the pipelined multi-copy one.
+INSTANTIATE_TEST_SUITE_P(Storage, GpuTableUvmAccumulate,
+                         testing::Combine(testing::Values(UvmStorage::Device, UvmStorage::Nvl, UvmStorage::PinnedHost),
+                                          testing::Values(int64_t{64}, int64_t{20000})));
 
 }  // namespace nve

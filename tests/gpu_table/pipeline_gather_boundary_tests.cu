@@ -204,4 +204,79 @@ void RunAllHitsBoundary(PipelineGatherBoundaryTest<IndexT>& fixture) {
 TEST_F(PipelineGatherBoundaryTestInt32, AllHitsBoundary) { RunAllHitsBoundary(*this); }
 TEST_F(PipelineGatherBoundaryTestInt64, AllHitsBoundary) { RunAllHitsBoundary(*this); }
 
+__global__ void SpinKernel(long long cycles) {
+  const long long start = clock64();
+  while (clock64() - start < cycles) {
+  }
+}
+
+// With num_aux_streams == 0 the miss-row scatter runs on the context's first aux stream. Delay
+// that stream so the scatter is still queued when find() returns; once the caller's stream is
+// synchronized, the output must nevertheless be complete.
+template <typename IndexT>
+void RunNoAuxStreamsScatterJoined(PipelineGatherBoundaryTest<IndexT>& fixture) {
+  constexpr int64_t n = 1000;
+  const size_t row = fixture.kRowSizeInBytes;
+  fixture.pipeline_params_.num_aux_streams = 0;
+
+  std::vector<IndexT> keys(n);
+  for (int64_t i = 0; i < n; i++) keys[i] = static_cast<IndexT>(i * 37 + 5);  // cold cache: all miss
+
+  void* raw_keys = nullptr;
+  void* raw_values = nullptr;
+  NVE_CHECK_(cudaMalloc(&raw_keys, n * sizeof(IndexT)));
+  NVE_CHECK_(cudaMalloc(&raw_values, n * row));
+  DevicePtr<void> d_keys(raw_keys);
+  DevicePtr<void> d_values(raw_values);
+  NVE_CHECK_(cudaMemcpy(d_keys.get(), keys.data(), n * sizeof(IndexT), cudaMemcpyHostToDevice));
+
+  auto run_find = [&]() {
+    auto keys_bw = std::make_shared<BufferWrapper<const void>>(fixture.ctx_, "keys", d_keys.get(),
+                                                               n * sizeof(IndexT));
+    auto values_bw = std::make_shared<BufferWrapper<void>>(fixture.ctx_, "values", d_values.get(),
+                                                           n * row);
+    fixture.gpu_table_->find(fixture.ctx_, n, std::move(keys_bw), nullptr, row,
+                             std::move(values_bw), nullptr);
+  };
+  // Warm-up: the first lookup allocates scratch buffers, and cudaMalloc/cudaFree synchronize
+  // the device, which would hide a missing stream join.
+  run_find();
+  NVE_CHECK_(cudaDeviceSynchronize());
+  NVE_CHECK_(cudaMemset(d_values.get(), 0, n * row));
+  NVE_CHECK_(cudaDeviceSynchronize());
+
+  int clock_khz = 0;
+  NVE_CHECK_(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0));
+  const cudaStream_t aux = fixture.ctx_->get_aux_streams("gather_kernel_aux_streams", 1)[0];
+  SpinKernel<<<1, 1, 0, aux>>>(static_cast<long long>(clock_khz) * 200);  // ~200 ms
+  NVE_CHECK_(cudaGetLastError());
+
+  run_find();
+  NVE_CHECK_(cudaStreamSynchronize(fixture.stream_));
+  EXPECT_EQ(cudaStreamQuery(aux), cudaSuccess) << "scatter still pending after the lookup stream synced";
+
+  // Read back on a non-blocking stream into pinned memory: a legacy-stream or pageable copy
+  // would implicitly wait for the aux stream.
+  cudaStream_t reader;
+  int8_t* h_values = nullptr;
+  NVE_CHECK_(cudaStreamCreateWithFlags(&reader, cudaStreamNonBlocking));
+  NVE_CHECK_(cudaMallocHost(&h_values, n * row));
+  NVE_CHECK_(cudaMemcpyAsync(h_values, d_values.get(), n * row, cudaMemcpyDeviceToHost, reader));
+  NVE_CHECK_(cudaStreamSynchronize(reader));
+  std::vector<int8_t> out(h_values, h_values + n * row);
+  NVE_CHECK_(cudaDeviceSynchronize());
+  NVE_CHECK_(cudaFreeHost(h_values));
+  NVE_CHECK_(cudaStreamDestroy(reader));
+
+  for (int64_t i = 0; i < n; i++) {
+    for (size_t j = 0; j < row; j++) {
+      ASSERT_EQ(out[static_cast<size_t>(i) * row + j],
+                fixture.uvm_table_ptr_[static_cast<uint64_t>(keys[i]) * row + j])
+          << "key " << keys[i] << " byte " << j;
+    }
+  }
+}
+TEST_F(PipelineGatherBoundaryTestInt32, NoAuxStreamsScatterJoined) { RunNoAuxStreamsScatterJoined(*this); }
+TEST_F(PipelineGatherBoundaryTestInt64, NoAuxStreamsScatterJoined) { RunNoAuxStreamsScatterJoined(*this); }
+
 }  // namespace nve

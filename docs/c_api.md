@@ -128,7 +128,7 @@ check every returned status before continuing.
 
 ### Data Types
 
-`nve_data_type_t` covers floating-point storage and rowwise quantized storage:
+`nve_data_type_t` covers floating-point and quantized storage:
 
 | Value | Description |
 | --- | --- |
@@ -142,6 +142,10 @@ check every returned status before continuing.
 | `NVE_DTYPE_QINT8_ROWWISE_F16` | int8 values with one fp16 scale per row |
 | `NVE_DTYPE_QUINT8_ROWWISE_F32` | uint8 values with fp32 scale and offset per row |
 | `NVE_DTYPE_QUINT8_ROWWISE_F16` | uint8 values with fp16 scale and offset per row |
+| `NVE_DTYPE_QINT4_GROUP32_F16` | two 4-bit codes per byte, followed by one fp16 scale per group of 32 values |
+| `NVE_DTYPE_QINT4_GROUP32_F32` | two 4-bit codes per byte, followed by one fp32 scale per group of 32 values |
+| `NVE_DTYPE_QINT4_GROUP16_F16` | two 4-bit codes per byte, followed by one fp16 scale per group of 16 values |
+| `NVE_DTYPE_QINT4_GROUP16_F32` | two 4-bit codes per byte, followed by one fp32 scale per group of 16 values |
 
 For rowwise quantized formats, `row_size_in_bytes` / `max_value_size` is the full stored row size: value bytes plus trailing scale metadata, and offset metadata for the affine `QUINT8` variants.
 

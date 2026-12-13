@@ -109,6 +109,10 @@ DataType_t convert_external_dtype(nve_data_type_t dt) noexcept {
     case NVE_DTYPE_QINT8_ROWWISE_F16: return DataType_t::QInt8RowwiseF16;
     case NVE_DTYPE_QUINT8_ROWWISE_F32: return DataType_t::QUint8RowwiseF32;
     case NVE_DTYPE_QUINT8_ROWWISE_F16: return DataType_t::QUint8RowwiseF16;
+    case NVE_DTYPE_QINT4_GROUP32_F16: return DataType_t::QInt4Group32F16;
+    case NVE_DTYPE_QINT4_GROUP32_F32: return DataType_t::QInt4Group32F32;
+    case NVE_DTYPE_QINT4_GROUP16_F16: return DataType_t::QInt4Group16F16;
+    case NVE_DTYPE_QINT4_GROUP16_F32: return DataType_t::QInt4Group16F32;
   }
   return DataType_t::Unknown;
 }
@@ -126,6 +130,10 @@ nve_data_type_t convert_external_dtype(DataType_t dt) noexcept {
     case DataType_t::QInt8RowwiseF16:  return NVE_DTYPE_QINT8_ROWWISE_F16;
     case DataType_t::QUint8RowwiseF32: return NVE_DTYPE_QUINT8_ROWWISE_F32;
     case DataType_t::QUint8RowwiseF16: return NVE_DTYPE_QUINT8_ROWWISE_F16;
+    case DataType_t::QInt4Group32F16: return NVE_DTYPE_QINT4_GROUP32_F16;
+    case DataType_t::QInt4Group32F32: return NVE_DTYPE_QINT4_GROUP32_F32;
+    case DataType_t::QInt4Group16F16: return NVE_DTYPE_QINT4_GROUP16_F16;
+    case DataType_t::QInt4Group16F32: return NVE_DTYPE_QINT4_GROUP16_F32;
   }
   return NVE_DTYPE_UNKNOWN;
 }

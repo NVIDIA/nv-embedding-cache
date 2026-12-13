@@ -79,28 +79,10 @@ void HostEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_k
     validate_pool_params(*pool_params);
   }
 
-  // Empty lookup (e.g. an all-empty-bags batch): nothing to gather, but CSR pooling
-  // may still have bags — zero them, matching torch.nn.EmbeddingBag and the GPU
-  // layers, which accept num_keys == 0.
+  // Empty lookup (e.g. an all-empty-bags batch): nothing to gather.
   if (num_keys == 0) {
-    const int64_t output_rows = get_lookup_output_rows(num_keys, pool_params);
-    if (output_rows > 0) {
-      NVE_CHECK_ARG_(output != nullptr, "Invalid output");
-      const size_t output_buffer_size =
-          static_cast<size_t>(output_rows) * static_cast<size_t>(output_stride);
-      auto output_bw = std::make_shared<BufferWrapper<void>>(ctx, "output", output, output_buffer_size);
-      auto* output_host = output_bw->access_buffer(cudaMemoryTypeUnregistered,
-                                                   /*copy_content=*/false, lookup_stream);
-      std::memset(output_host, 0, output_buffer_size);
-      auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
-      if (final_output != nullptr && final_output != output) {
-        NVE_CHECK_(cudaMemcpyAsync(output, final_output, output_buffer_size,
-                                   cudaMemcpyDefault, lookup_stream));
-      }
-    }
-    if (hitrates) {
-      hitrates[0] = 1.f;  // vacuously, no key missed
-    }
+    finish_empty_lookup(ctx, pool_params, table_->get_value_type(), table_->get_max_row_size(),
+                        output, output_stride, hitrates);
     return;
   }
   NVE_CHECK_ARG_(output != nullptr, "Invalid output");
@@ -119,11 +101,14 @@ void HostEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_k
     const DataType_t in_dtype = table_->get_value_type();
     const DataType_t out_dtype = pool_params->output_type;
     if (in_dtype == out_dtype) {
-      NVE_CHECK_ARG_(output_stride >= static_cast<int64_t>(row_size),
-                     "Output stride is too small for same-type Concatenate: got ", output_stride,
-                     " bytes, need at least ", row_size, " bytes (full row)");
       pool_params = nullptr;
     }
+  }
+  // Without pooling, the table and the default-embedding fill write a full row per key at output_stride.
+  if (!pool_params) {
+    NVE_CHECK_ARG_(output_stride >= static_cast<int64_t>(row_size),
+                   "Output stride is too small: got ", output_stride,
+                   " bytes, need at least ", row_size, " bytes (full row)");
   }
 
   // When pooling, the table gathers all num_keys raw rows into a host scratch buffer (one row per
@@ -238,8 +223,9 @@ void HostEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_k
   if (output_bw != nullptr) {
     auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
     if (final_output != nullptr && final_output != output) {
-      NVE_CHECK_(cudaMemcpyAsync(output, final_output, output_buffer_size,
-                                 cudaMemcpyDefault, lookup_stream));
+      // Copy only the gathered rows: a strided output may hold other data between them.
+      copy_strided_rows_async(output, final_output, num_keys, static_cast<int64_t>(row_size),
+                              output_stride, lookup_stream);
     }
   }
   // Same for hitmask, when the caller supplied one.

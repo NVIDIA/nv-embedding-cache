@@ -96,6 +96,22 @@ void call_compute_location_mapping(const IndexT* chunk_counts,
     NVE_CHECK_(cudaGetLastError()); // Check kernel launch didn't generate an error
 }
 
+// Sets offsets[*num_runs] = num_keys (the end offset of the last run).
+template<typename IndexType>
+__global__ void write_last_offset(IndexType* __restrict__ offsets,
+                                  const IndexType* __restrict__ num_runs,
+                                  const IndexType num_keys)
+{
+    offsets[*num_runs] = num_keys;
+}
+
+template<typename IndexT>
+void call_write_last_offset(IndexT* offsets, const IndexT* num_runs, uint64_t num_keys, cudaStream_t stream)
+{
+    write_last_offset<IndexT><<<1, 1, 0, stream>>>(offsets, num_runs, static_cast<IndexT>(num_keys));
+    NVE_CHECK_(cudaGetLastError()); // Check kernel launch didn't generate an error
+}
+
 template<typename IndexT, int32_t MAX_RUN_SIZE = -1>
 class Deduper
 {
@@ -168,14 +184,16 @@ public:
             // Over-scan: scan num_keys items (the upper bound on unique runs)
             // instead of num_unique_out+1, so this scan no longer depends on
             // the host-side unique count and we can drop the sync that used to
-            // precede it. d_offsets[k] = sum(d_counts_out[0..k)); for k in
-            // [0, num_unique_out] that sums only valid RLE counts, so
-            // d_offsets[0..num_unique_out] are exact. Consumers of this (-1)
-            // path read only d_offsets[0..num_unique_out); the junk tail beyond
-            // (d_counts_out was not zeroed) is never read.
+            // precede it. d_offsets[k] = sum(d_counts_out[0..k)), so
+            // d_offsets[0..num_unique_out) are exact; the tail beyond is junk
+            // (d_counts_out was not zeroed).
             NVE_CHECK_(cub::DeviceScan::ExclusiveSum(
                 d_temp_storage_ex_sum_, temp_storage_bytes_ex_sum_,
                 d_counts_out, d_offsets, static_cast<int>(num_keys), stream));
+            // Consumers (e.g. GradientDedup) read d_offsets[num_unique_out] for
+            // the last run's count; the scan leaves it unwritten when every key
+            // is unique (num_unique_out == num_keys), so set it explicitly.
+            call_write_last_offset<IndexT>(d_offsets, d_num_runs_out_, num_keys, stream);
         } else {
             // This path needs num_unique_out on the host to bound the split
             // kernels, so it syncs here (the -1 path syncs only once, below).

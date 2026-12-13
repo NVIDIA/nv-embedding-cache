@@ -41,8 +41,9 @@ if HAS_TORCH_OPS:
 
     @torch.library.register_fake("nve_ops::embedding_lookup")
     def _embedding_lookup_fake(marker, keys, embedding_size, dtype):
+        # The kernels flatten keys: one output row per key, whatever the key shape.
         return keys.new_empty(
-            (keys.size(0), embedding_size), dtype=_fake_out_dtype(dtype))
+            (keys.numel(), embedding_size), dtype=_fake_out_dtype(dtype))
 
     @torch.library.register_fake("nve_ops::embedding_lookup_with_pooling")
     def _embedding_lookup_with_pooling_fake(
@@ -52,3 +53,19 @@ if HAS_TORCH_OPS:
                              "include_last_offset=True convention)")
         return offsets.new_empty(
             (offsets.size(0) - 1, embedding_size), dtype=_fake_out_dtype(dtype))
+
+    @torch.library.register_fake("nve_ops::collection_lookup_pooled")
+    def _collection_lookup_pooled_fake(
+            marker, values, offsets, weights, pooling_types, total_dim, dtype):
+        # B = (size - 1) // F; the op checks size == F * B + 1 at run time (no guard here, see
+        # nve_layer_collections._NVCollectionBase._check_inputs).
+        num_features = len(pooling_types)
+        return values.new_empty(
+            ((offsets.size(0) - 1) // num_features, total_dim), dtype=_fake_out_dtype(dtype))
+
+    @torch.library.register_fake("nve_ops::collection_lookup")
+    def _collection_lookup_fake(marker, values, offsets, embedding_dims, dtype):
+        # Per-feature key counts come from the offsets' values: data-dependent sizes.
+        ctx = torch.library.get_ctx()
+        return [values.new_empty((ctx.new_dynamic_size(), dim), dtype=_fake_out_dtype(dtype))
+                for dim in embedding_dims]

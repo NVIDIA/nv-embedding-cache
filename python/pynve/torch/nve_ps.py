@@ -24,7 +24,7 @@ from json import dumps, loads
 class SimpleInitializer (Iterator):
     """Yields (keys, values) batches for NVEParameterServer.
 
-    Values are random rows of data_type, or slices of init_tensor. For a rowwise-quantized
+    Values are random rows of data_type, or slices of init_tensor. For a quantized
     data_type, init_tensor is required and holds raw stored rows (uint8 [num_rows, row_bytes]).
     """
     def __init__(self,
@@ -36,7 +36,7 @@ class SimpleInitializer (Iterator):
         self.num_rows = num_rows
         storage_data_type = nve_dtypes.resolve_data_type(data_type)
         self.data_type = nve_dtypes.output_torch_type(storage_data_type)
-        self.raw_rows = nve.is_quant_rowwise(storage_data_type)
+        self.raw_rows = nve.is_quantized(storage_data_type)
         # Per-row width of init_tensor: stored bytes for quantized types, values otherwise.
         if self.raw_rows:
             if init_tensor is None:

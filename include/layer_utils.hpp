@@ -174,6 +174,9 @@ class LayerExecutionContext: public ExecutionContext {
   // For now only auto-insert can be offloaded and only one can exist at a given time for every table
   // todo: extend to multiple futures when needed.
   std::vector<ThreadPool::result_type> parallel_task_res_;
+  // Future of the parallel task releasing its context on this thread. That task may destroy the
+  // context from inside itself, so the destructor must not wait on it.
+  static inline thread_local const ThreadPool::result_type* running_task_ = nullptr;
 
  private:
   // Reap all finished async tasks (they queue work on the streams, so this must precede the stream
@@ -182,7 +185,7 @@ class LayerExecutionContext: public ExecutionContext {
     std::exception_ptr first_error;
     for (size_t table_id = 0; table_id < parallel_task_res_.size(); table_id++) {
       auto& res = parallel_task_res_[table_id];
-      if (!res.valid()) {
+      if (!res.valid() || &res == running_task_) {
         continue;
       }
       try {
@@ -321,7 +324,7 @@ private:
 /**
  * Holds an `AutoInsertHandler`'s modify lock for the enclosing scope.
  *
- * Layers must not run a modify op (update / accumulate / clear / erase) in parallel with an
+ * Layers must not run a modify op (insert / update / accumulate / clear / erase) in parallel with an
  * auto-insert. Releasing on scope exit keeps that lock balanced when the table op throws - a
  * leaked modify lock deadlocks every later modify, including the one in the layer destructor.
  *
@@ -364,6 +367,22 @@ int64_t get_lookup_output_rows(
     int64_t num_keys, const EmbeddingLayerBase::PoolingParams* pool_params);
 
 /**
+ * Copy `num_rows` rows of `row_bytes` each from `src` to `dst`, both at `stride`, on `stream`.
+ * Bytes between rows in `dst` are left untouched and nothing is written past the last row.
+ */
+void copy_strided_rows_async(void* dst, const void* src, int64_t num_rows, int64_t row_bytes,
+                             int64_t stride, cudaStream_t stream);
+
+/**
+ * Complete a lookup with no keys: CSR pooling may still have (empty) bags, which are zeroed to
+ * match torch.nn.EmbeddingBag; every other layout has no output rows. Only each bag's bytes are
+ * written (`value_dtype`/`row_size` describe the stored rows). Sets hitrates (if given).
+ */
+void finish_empty_lookup(context_ptr_t& ctx, const EmbeddingLayerBase::PoolingParams* pool_params,
+                         DataType_t value_dtype, int64_t row_size, void* output,
+                         int64_t output_stride, float* hitrates);
+
+/**
  * Pool/dequantize a host-resident gather buffer into a host-resident output buffer using the
  * CPU pooling kernels (cpu_ops/cpu_pooling.hpp). Shared by the host layer and by the hierarchical
  * layer's no-GPU-tier pooling path.
@@ -379,6 +398,9 @@ int64_t get_lookup_output_rows(
  * rowwise-quantization metadata, without conversion or reduction.
  *
  * @tparam KeyType key/offset element type (int32_t or int64_t).
+ * CSR offsets must start at 0 and end at num_keys. A malformed bag in between is pooled clamped
+ * to [0, num_keys] (a decreasing bag pools to zeros).
+ *
  * @param max_tasks Upper bound on the number of thread pool tasks used (see select_num_tasks).
  */
 template <typename KeyType>

@@ -175,10 +175,13 @@ class NumaThreadPool final : public ThreadPool {
   int64_t submit_n(int64_t task_idx, int64_t num_tasks, const indexed_task_type& task,
                    result_type* results, int64_t workgroup) override;
 
+  int64_t workgroup_num_workers(int64_t workgroup) const noexcept override;
+
  private:
   std::vector<std::mutex> tasks_guards_;
   std::vector<task_queue_type> tasks_;
   std::vector<std::condition_variable> on_submits_;
+  std::vector<int64_t> workgroup_num_workers_;
 
   std::vector<std::thread> workers_;
 

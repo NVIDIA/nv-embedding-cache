@@ -72,9 +72,11 @@ inline void CallPipelineScatter(const FindOutput* out_buff,
                                 size_t num_indices, 
                                 int8_t* buff, 
                                 size_t row_size_in_bytes,
+                                size_t value_stride,
                               const cudaStream_t stream = 0)
 {
-    if (row_size_in_bytes % 16 == 0) {
+    // Output rows start at multiples of value_stride, so the vector width must divide both.
+    if (row_size_in_bytes % 16 == 0 && value_stride % 16 == 0) {
         if (sizeof(uint4) * 32 <= row_size_in_bytes) {
             CallPipelineScatterInner<32, uint4>(out_buff, num_indices, buff, row_size_in_bytes, stream);
         }
@@ -93,7 +95,7 @@ inline void CallPipelineScatter(const FindOutput* out_buff,
         else if (sizeof(uint4) * 1 <= row_size_in_bytes) {
             CallPipelineScatterInner<1, uint4>(out_buff, num_indices, buff, row_size_in_bytes, stream);
         }
-    } else if (row_size_in_bytes % 4 == 0) {
+    } else if (row_size_in_bytes % 4 == 0 && value_stride % 4 == 0) {
         CallPipelineScatterInner<32, uint32_t>(out_buff, num_indices, buff, row_size_in_bytes, stream);
     } else {
         CallPipelineScatterInner<32, int8_t>(out_buff, num_indices, buff, row_size_in_bytes, stream);
@@ -105,6 +107,7 @@ template<typename IndexT>
 cudaError_t launchGpuGatherKernel(const FindOutput* d_sorted_find_output, 
                                   uint64_t num_keys_for_gather, 
                                   size_t row_size_in_bytes, 
+                                  size_t value_stride,
                                   uint32_t num_keys_per_y,
                                   cudaStream_t gather_stream)
 {
@@ -114,11 +117,11 @@ cudaError_t launchGpuGatherKernel(const FindOutput* d_sorted_find_output,
     constexpr auto unroll = 8;
     dim3 gather_grid_dims(static_cast<uint32_t>(ceil_div(num_keys_for_gather, static_cast<uint64_t>(num_keys_per_block_gather))));
     
-    if (row_size_in_bytes % 16 == 0)
+    if (row_size_in_bytes % 16 == 0 && value_stride % 16 == 0)
     {
         nve::gather<IndexT, uint4, block_y, unroll, 32><<<gather_grid_dims, gather_block_dims, 0, gather_stream>>>(d_sorted_find_output, num_keys_for_gather, num_keys_per_y, static_cast<uint32_t>(row_size_in_bytes));
         return cudaGetLastError();
-    } else if (row_size_in_bytes % 4 == 0)
+    } else if (row_size_in_bytes % 4 == 0 && value_stride % 4 == 0)
     {
         nve::gather<IndexT, uint32_t, block_y, unroll, 32><<<gather_grid_dims, gather_block_dims, 0, gather_stream>>>(d_sorted_find_output, num_keys_for_gather, num_keys_per_y, static_cast<uint32_t>(row_size_in_bytes));
         return cudaGetLastError();
@@ -132,7 +135,6 @@ cudaError_t launchGpuGatherKernel(const FindOutput* d_sorted_find_output,
 template<uint32_t CHUNK_COPY_SIZE, uint32_t vec_size>
 void processGatherChunk(const FindOutput* h_sorted_find_output,
                        int8_t* h_values,
-                       size_t value_stride,
                        size_t row_size_in_bytes,
                        uint64_t base_key,
                        uint64_t start_row,
@@ -145,7 +147,7 @@ void processGatherChunk(const FindOutput* h_sorted_find_output,
             
             FindOutput key = reinterpret_cast<const FindOutput*>(h_sorted_find_output)[(base_key + i + j)];
             src_ptr_arr[j] = reinterpret_cast<int8_t*>(key.src_ptr);
-            dst_ptr_arr[j] = reinterpret_cast<int8_t*>(reinterpret_cast<int8_t*>(h_values) + (base_key + i + j) * value_stride);
+            dst_ptr_arr[j] = reinterpret_cast<int8_t*>(reinterpret_cast<int8_t*>(h_values) + (base_key + i + j) * row_size_in_bytes);
         }
 
         for (uint64_t j = 0; j < row_size_in_bytes; j += CHUNK_COPY_SIZE) {
@@ -183,19 +185,19 @@ void gather_task_impl(uint64_t n,
         rem  = n - (base_key + main_loop_size);
     }
     // process main loop with unroll of vec_size
-    processGatherChunk<CHUNK_COPY_SIZE, vec_size>(h_sorted_find_output, h_values, value_stride, row_size_in_bytes, base_key, 0, main_loop_size);
+    processGatherChunk<CHUNK_COPY_SIZE, vec_size>(h_sorted_find_output, h_values, row_size_in_bytes, base_key, 0, main_loop_size);
     // process rem with unroll of 1
     if (rem > 0) {
-        processGatherChunk<CHUNK_COPY_SIZE, 1>(h_sorted_find_output, h_values, value_stride, row_size_in_bytes, base_key, main_loop_size, main_loop_size + rem);
+        processGatherChunk<CHUNK_COPY_SIZE, 1>(h_sorted_find_output, h_values, row_size_in_bytes, base_key, main_loop_size, main_loop_size + rem);
     }
     
     
     if (bDoScatterInThread)
     {
         const FindOutput* out_buff = (d_sorted_find_output)+(base_key);
-        int8_t* buff = reinterpret_cast<int8_t*>(h_values) + (base_key) * value_stride;
+        int8_t* buff = reinterpret_cast<int8_t*>(h_values) + (base_key) * row_size_in_bytes;
         auto stream = aux_streams[(idx % (params.num_aux_streams))];
-        CallPipelineScatter(out_buff, main_loop_size + rem, buff, row_size_in_bytes, stream);
+        CallPipelineScatter(out_buff, main_loop_size + rem, buff, row_size_in_bytes, value_stride, stream);
     }
 }
 
@@ -208,7 +210,9 @@ void executeCpuGatherPhase(std::shared_ptr<nve::ExecutionContext> ctx,
                           uint64_t n,
                           const FindOutput* d_sorted_find_output,
                           cudaEvent_t event_copy_find_output,
+                          cudaEvent_t event_scatter_done,
                           std::vector<cudaStream_t>& aux_streams,
+                          cudaStream_t stream,
                           GatherKernelPipelineParams params,
                           int device_id)
 {
@@ -261,7 +265,10 @@ void executeCpuGatherPhase(std::shared_ptr<nve::ExecutionContext> ctx,
     
     if (!bDoScatterInThread)
     {
-        CallPipelineScatter(d_sorted_find_output, n, h_values, row_size_in_bytes, aux_streams[0]);
+        CallPipelineScatter(d_sorted_find_output, n, h_values, row_size_in_bytes, value_stride, aux_streams[0]);
+        // Join the scatter back into the caller's stream: it writes the miss rows of d_values.
+        NVE_CHECK_(cudaEventRecord(event_scatter_done, aux_streams[0]));
+        NVE_CHECK_(cudaStreamWaitEvent(stream, event_scatter_done, 0));
     }
     else
     {
@@ -335,14 +342,17 @@ void gather_flow_pipeline(std::shared_ptr<nve::ExecutionContext> ctx,
     cudaEvent_t event_sort;
     cudaEvent_t event_copy_find_output;
     cudaEvent_t event_gpu_gather_done;
+    cudaEvent_t event_scatter_done;
     NVE_CHECK_(cudaEventCreate(&event_misses));
     NVE_CHECK_(cudaEventCreate(&event_sort));
     NVE_CHECK_(cudaEventCreate(&event_copy_find_output));
     NVE_CHECK_(cudaEventCreate(&event_gpu_gather_done));
+    NVE_CHECK_(cudaEventCreate(&event_scatter_done));
     events.push_back(event_misses);
     events.push_back(event_sort);
     events.push_back(event_copy_find_output);
     events.push_back(event_gpu_gather_done);
+    events.push_back(event_scatter_done);
     auto thread_pool = ctx->get_thread_pool();
 
     //////////////////////////////////////////////////////////////////////////////////////////////
@@ -364,6 +374,7 @@ void gather_flow_pipeline(std::shared_ptr<nve::ExecutionContext> ctx,
                                 d_find_output,
                                 d_keys,
                                 n,
+                                value_stride,
                                 cache_data);
         NVE_CHECK_(cudaGetLastError());
         NVE_CHECK_(cudaMemcpyAsync(&curr_misses, cache_data.misses, sizeof(int64_t), cudaMemcpyDefault, stream));
@@ -396,7 +407,7 @@ void gather_flow_pipeline(std::shared_ptr<nve::ExecutionContext> ctx,
         if (num_keys_for_gather > 0) {
             auto constexpr num_keys_per_y = 128;
             NVE_CHECK_(cudaStreamWaitEvent(gather_stream, event_sort, 0));
-            NVE_CHECK_(launchGpuGatherKernel<IndexT>(d_sorted_find_output + misses, num_keys_for_gather, row_size_in_bytes, num_keys_per_y, gather_stream));
+            NVE_CHECK_(launchGpuGatherKernel<IndexT>(d_sorted_find_output + misses, num_keys_for_gather, row_size_in_bytes, value_stride, num_keys_per_y, gather_stream));
             NVE_CHECK_(cudaEventRecord(event_gpu_gather_done, gather_stream));
             NVE_CHECK_(cudaStreamWaitEvent(stream, event_gpu_gather_done, 0));
         }
@@ -404,7 +415,7 @@ void gather_flow_pipeline(std::shared_ptr<nve::ExecutionContext> ctx,
     
     //////////////////////////////////////////////////////////////////////////////////////////////
     // cpu gather phase
-    executeCpuGatherPhase<IndexT, TagT>(std::move(ctx), h_sorted_find_output, h_values, value_stride, row_size_in_bytes, misses, d_sorted_find_output, event_copy_find_output, aux_streams, params, device_id);
+    executeCpuGatherPhase<IndexT, TagT>(std::move(ctx), h_sorted_find_output, h_values, value_stride, row_size_in_bytes, misses, d_sorted_find_output, event_copy_find_output, event_scatter_done, aux_streams, stream, params, device_id);
 
     for (auto event : events) {
         NVE_CHECK_(cudaEventDestroy(event));

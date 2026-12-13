@@ -38,6 +38,8 @@
 #include <torch/csrc/inductor/aoti_package/model_package_loader.h>
 
 #include "python/pynve/bindings/binding_layers.hpp"
+#include "python/pynve/torch_bindings/nve_collection.hpp"
+#include "python/pynve/torch_bindings/nve_collection_config.hpp"
 #include "python/pynve/torch_bindings/nve_registry.hpp"
 #include "include/bit_ops.hpp"
 #include "include/execution_context.hpp"
@@ -54,6 +56,17 @@ struct LoadedLayer {
     // Per-layer identity marker. The LayerDirectory owns it; the AOTI container
     // holds only a non-owning (user_managed) handle, and the NVELayerRegistry is
     // keyed by its data_ptr(). Must outlive the loader.
+    at::Tensor marker;
+    // False for a collection's table whose marker is not a constant of the AOTI package (the
+    // graph calls the collection's op, not the table's); it is still registered.
+    bool marker_bound = true;
+};
+
+// A collection (metadata v3) over already-loaded table layers; its marker works like a layer's.
+struct LoadedCollection {
+    int64_t collection_id;
+    std::string module_path;
+    std::shared_ptr<NVEmbeddingCollectionBinding> binding;
     at::Tensor marker;
 };
 
@@ -128,7 +141,20 @@ inline std::shared_ptr<MemBlock> create_memblock(
     return nullptr;
 }
 
-static constexpr int METADATA_SCHEMA_VERSION = 2;
+// Whether a "Linear" memblock resource is rebuilt on a GPU rather than on the host.
+// A topology override wins (it names GPUs). Else "device_ids" decides: only whether it is
+// empty matters, the GPU is always chosen at load time, never from the saved ids. Exports
+// without the field (26.07-26.11) keep the caller's layer-type guess.
+inline bool linear_memblock_on_device(const nlohmann::json& mb_cfg, bool has_override,
+                                      bool layer_guess) {
+    if (has_override) return true;
+    auto ids_it = mb_cfg.find("device_ids");
+    if (ids_it != mb_cfg.end()) return !ids_it->empty();
+    return layer_guess;
+}
+
+// Highest version this loader reads (earlier version still load).
+static constexpr int METADATA_SCHEMA_VERSION = 3;
 
 // Resource id as used in metadata.json (e.g. "mb-<id>", "ps-<id>").
 using resource_id_type = std::string;
@@ -239,13 +265,20 @@ public:
                        "up to version " + std::to_string(METADATA_SCHEMA_VERSION) +
                        ". Upgrade the NVE runtime.");
             raw["layers"] = apply_layer_config_overrides(raw.at("layers"), overrides);
+            const nlohmann::json collections = raw.value("collections", nlohmann::json::array());
+            collection_tables_ = collection_table_paths(collections);
             load_layers_v2(raw, loader, pkg_fqns, device_index, topology);
+            load_collections(collections, loader, pkg_fqns, device_index);
         }
     }
 
     ~LayerDirectory() {
-        for (const auto& [id, ll] : layers_) {
-            NVELayerRegistry::instance().unregister_binding(ll.marker.data_ptr());
+        // Collections hold their tables' bindings, so unregister them first.
+        for (const LoadedCollection& lc : collections_) {
+            NVELayerRegistry::instance().unregister_collection(lc.marker.data_ptr());
+        }
+        for (const std::pair<const int64_t, LoadedLayer>& entry : layers_) {
+            NVELayerRegistry::instance().unregister_binding(entry.second.marker.data_ptr());
         }
     }
 
@@ -255,8 +288,13 @@ public:
     // fresh non-user-managed tensor and breaks dispatch. No re-registration is
     // needed (the marker tensor / its data_ptr is unchanged).
     void rebind_markers(torch::inductor::AOTIModelPackageLoader& loader) {
-        for (auto& [id, ll] : layers_) {
-            write_marker(loader, marker_fqn(ll.module_path), ll.marker);
+        for (std::pair<const int64_t, LoadedLayer>& entry : layers_) {
+            if (entry.second.marker_bound) {
+                write_marker(loader, marker_fqn(entry.second.module_path), entry.second.marker);
+            }
+        }
+        for (LoadedCollection& lc : collections_) {
+            write_marker(loader, marker_fqn(lc.module_path), lc.marker);
         }
     }
 
@@ -274,6 +312,9 @@ public:
     }
 
     size_t size() const { return layers_.size(); }
+
+    // Collections in metadata order (schema v3; empty for older exports).
+    const std::vector<LoadedCollection>& collections() const { return collections_; }
 
 private:
     // Point the container's marker constant at `marker` (no copy) in BOTH
@@ -293,19 +334,89 @@ private:
                          const std::set<std::string>& pkg_fqns,
                          int device_index) {
         const std::string fqn = marker_fqn(module_path);
-        NVE_CHECK_(pkg_fqns.count(fqn) > 0,
+        // A collection's table may be absent: the graph calls the collection's op instead.
+        const bool bind = pkg_fqns.count(fqn) > 0;
+        if (!bind) {
+            check_marker_constant(pkg_fqns, fqn, collection_tables_.count(module_path) > 0);
+        }
+        at::Tensor marker = make_marker(layer_id, device_index);
+        if (bind) {
+            write_marker(loader, fqn, marker);
+        }
+        NVELayerRegistry::instance().register_binding(marker.data_ptr(), layer);
+        layers_[layer_id] = {layer_id, std::move(module_path), std::move(layer), marker, bind};
+    }
+
+    // Throws unless `fqn` is an updatable constant of the package (or `optional`).
+    static void check_marker_constant(const std::set<std::string>& pkg_fqns,
+                                      const std::string& fqn, bool optional) {
+        NVE_CHECK_(optional || pkg_fqns.count(fqn) > 0,
                    "nve_loader: marker constant '" + fqn + "' is not an "
                    "updatable constant in the AOTI package. It was likely "
                    "baked inline; re-export with export_aot (it sets "
                    "aot_inductor.use_runtime_constant_folding=True).");
-        auto opts = at::TensorOptions().dtype(at::kLong);
+    }
+
+    static at::Tensor make_marker(int64_t id, int device_index) {
+        at::TensorOptions opts = at::TensorOptions().dtype(at::kLong);
         opts = (device_index >= 0) ? opts.device(at::kCUDA, device_index)
                                    : opts.device(at::kCPU);
-        at::Tensor marker = at::tensor(std::vector<int64_t>{layer_id}, opts);
-        write_marker(loader, fqn, marker);
-        NVELayerRegistry::instance().register_binding(marker.data_ptr(), layer);
-        layers_[layer_id] = {layer_id, std::move(module_path),
-                             std::move(layer), marker};
+        return at::tensor(std::vector<int64_t>{id}, opts);
+    }
+
+    static std::set<std::string> collection_table_paths(const nlohmann::json& collections) {
+        std::set<std::string> paths;
+        for (const nlohmann::json& collection : collections) {
+            for (const nlohmann::json& table : collection.at("tables")) {
+                paths.insert(table.at("module_path").get<std::string>());
+            }
+        }
+        return paths;
+    }
+
+    // Builds each collection's binding over its (already loaded) table layers and registers it
+    // under a fresh marker bound to the collection's marker constant.
+    void load_collections(const nlohmann::json& collections,
+                          torch::inductor::AOTIModelPackageLoader& loader,
+                          const std::set<std::string>& pkg_fqns,
+                          int device_index) {
+        if (collections.empty()) {
+            return;
+        }
+        std::map<std::string, std::shared_ptr<NVEmbedBinding<int64_t>>> by_path;
+        for (const std::pair<const int64_t, LoadedLayer>& entry : layers_) {
+            by_path[entry.second.module_path] = entry.second.binding;
+        }
+        for (const nlohmann::json& entry : collections) {
+            const int64_t collection_id = entry.at("id").get<int64_t>();
+            std::string module_path = entry.at("module_path").get<std::string>();
+            std::vector<std::shared_ptr<NVEmbedBinding<int64_t>>> tables;
+            std::vector<int64_t> feature_tables;
+            for (const nlohmann::json& table : entry.at("tables")) {
+                const std::string table_path = table.at("module_path").get<std::string>();
+                std::map<std::string, std::shared_ptr<NVEmbedBinding<int64_t>>>::const_iterator it =
+                    by_path.find(table_path);
+                NVE_CHECK_(it != by_path.end(), "nve_loader: collection '", module_path,
+                           "' names table layer '", table_path,
+                           "', which is not in the exported layers");
+                const size_t num_features = table.at("feature_names").size();
+                feature_tables.insert(feature_tables.end(), num_features,
+                                      static_cast<int64_t>(tables.size()));
+                tables.push_back(it->second);
+            }
+            std::shared_ptr<NVEmbeddingCollectionBinding> binding =
+                std::make_shared<NVEmbeddingCollectionBinding>(
+                    std::move(tables), std::move(feature_tables),
+                    collection_config_from_json(entry.value("config", nlohmann::json())));
+
+            const std::string fqn = marker_fqn(module_path);
+            check_marker_constant(pkg_fqns, fqn, /*optional=*/false);
+            at::Tensor marker = make_marker(collection_id, device_index);
+            write_marker(loader, fqn, marker);
+            NVELayerRegistry::instance().register_collection(marker.data_ptr(), binding);
+            collections_.push_back({collection_id, std::move(module_path), std::move(binding),
+                                    marker});
+        }
     }
 
     // True when storage_ref names a PS resource (already built or described in metadata).
@@ -418,8 +529,11 @@ private:
         } else {
             // Not in topology → the supplied device_index.
             int dev = override.empty() ? device_index : override.front();
+            const bool resident = mb_type.find("Linear") != std::string::npos
+                ? linear_memblock_on_device(mb_cfg, !override.empty(), device_resident)
+                : device_resident;
             mb = create_memblock(mb_type, emb_size, num_emb, nve_dtype,
-                                 dev, device_resident);
+                                 dev, resident);
         }
 
         resource_dir_->insert_memblock(key, mb);
@@ -550,6 +664,15 @@ private:
                     needs_weight_load = true;
                 }
 
+                // HostLayer reads rows on the CPU: a device block (e.g. a "Linear" put on
+                // a GPU by a topology override) would segfault on the first read.
+                if (layer_type == "HostLayer") {
+                    auto linear = std::dynamic_pointer_cast<LinearMemBlock>(mem_block);
+                    NVE_CHECK_(!linear || linear->get_device_ids().empty(),
+                               "nve_loader: HostLayer '" + module_path + "' needs host-accessible "
+                               "storage, but resource '" + storage_ref + "' is a device LinearMemBlock");
+                }
+
                 // Weight file is always named after the original (pre-remap) storage_ref.
                 std::string weight_key = storage_ref.empty()
                     ? [&]{ auto s = module_path;
@@ -615,6 +738,9 @@ private:
     std::string save_path_;
     std::shared_ptr<ResourceDirectory> resource_dir_;
     std::map<int64_t, LoadedLayer> layers_;
+    std::vector<LoadedCollection> collections_;
+    // Module paths of the layers that are tables of a collection.
+    std::set<std::string> collection_tables_;
 };
 
 }  // namespace nve

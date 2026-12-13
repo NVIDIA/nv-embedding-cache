@@ -20,6 +20,8 @@
 import os
 import json
 import tempfile
+import types
+import warnings
 import numpy as np
 import pytest
 import torch
@@ -88,7 +90,7 @@ def test_export_and_load():
         # Verify metadata
         with open(os.path.join(save_dir, "metadata.json")) as f:
             metadata = json.load(f)
-        assert metadata["version"] == 2
+        assert metadata["version"] == 3
         assert len(metadata["layers"]) == 1
         layer0 = metadata["layers"][0]
         assert layer0["num_embeddings"] == NUM_EMB
@@ -106,6 +108,19 @@ def test_export_and_load():
         assert torch.allclose(expected, actual, atol=1e-6), \
             f"Output mismatch: max diff = {(expected - actual).abs().max()}"
         print(f"PASS: export/load outputs match (max diff = {(expected - actual).abs().max():.2e})")
+
+
+def test_export_multidim_keys_shape_matches_eager():
+    """The traced (fake) output shape must match eager for N-D keys: one row per key."""
+    model = SimpleModel(optimize_for_training=False)
+    keys = torch.randint(0, NUM_EMB, (4, 3), device=DEVICE, dtype=torch.int64)
+    expected = model(keys)
+    assert expected.shape == (keys.numel(), EMB_SIZE)
+
+    ep = torch.export.export(model, (keys,))
+    output_node = next(n for n in ep.graph.nodes if n.op == "output")
+    traced = output_node.args[0][0].meta["val"]
+    assert tuple(traced.shape) == tuple(expected.shape)
 
 
 def test_export_dynamic_shapes():
@@ -166,7 +181,7 @@ def test_export_and_load_gpu():
 
         with open(os.path.join(save_dir, "metadata.json")) as f:
             metadata = json.load(f)
-        assert metadata["version"] == 2
+        assert metadata["version"] == 3
         assert len(metadata["layers"]) == 1
         layer0 = metadata["layers"][0]
         assert layer0["num_embeddings"] == NUM_EMB
@@ -396,7 +411,7 @@ def test_save_load_hierarchical():
         # Verify metadata
         with open(os.path.join(save_dir, "metadata.json")) as f:
             metadata = json.load(f)
-        assert metadata["version"] == 2
+        assert metadata["version"] == 3
         assert len(metadata["layers"]) == 1
         layer0 = metadata["layers"][0]
         assert layer0["layer_type"] == "Hierarchical"
@@ -601,33 +616,6 @@ class TwoLayerModel(torch.nn.Module):
         return self.emb_a(keys) + self.emb_b(keys)
 
 
-def test_v2_metadata_schema():
-    """Exported metadata.json is v2 object format with resources + layers."""
-    model = SimpleModel(layer_type=nve_layers.LayerType.LinearUVM,
-                        optimize_for_training=False)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        save_dir = os.path.join(tmpdir, "export")
-        save_nve(model, save_dir)
-        with open(os.path.join(save_dir, "metadata.json")) as f:
-            meta = json.load(f)
-        assert isinstance(meta, dict), "v2 metadata must be a JSON object, not array"
-        assert meta["version"] == 2
-        assert "resources" in meta
-        assert "layers" in meta
-        assert "memblocks" in meta["resources"]
-        assert len(meta["layers"]) == 1
-        layer0 = meta["layers"][0]
-        assert "storage_ref" in layer0
-        ref = layer0["storage_ref"]
-        assert ref in meta["resources"]["memblocks"]
-        mb_desc = meta["resources"]["memblocks"][ref]
-        assert mb_desc["row_elements"] == EMB_SIZE
-        assert mb_desc["num_rows"] == NUM_EMB
-        assert "float32" in mb_desc["dtype"]
-        assert "devices" not in mb_desc, "No device indices should be serialized"
-    print("PASS: v2 metadata schema is correct")
-
-
 def test_shared_memblock_within_model():
     """Two layers sharing one ManagedMemBlock round-trip with one .nve file."""
     num_emb, emb_size, gpu_cache = 512, 8, 1024 * 1024
@@ -675,29 +663,45 @@ class _StubMemblockModule:
     """Lightweight stand-in for an NVEmbeddingBase carrying just the attributes
     the memblock descriptor reads, so the pure type logic can be exercised
     without constructing real (shared) UserMemBlocks."""
-    def __init__(self, layer_type, memblock_type, layer_id=0):
+    def __init__(self, layer_type, memblock_type, layer_id=0, device_ids=(0,)):
         self.layer_type = layer_type
         self.memblock_type = memblock_type
         self.id = layer_id
         self.embedding_size = EMB_SIZE
         self.num_embeddings = NUM_EMB
         self.storage_data_type = nve.DataType_t.Float32
+        self.storage = types.SimpleNamespace(device_ids=list(device_ids))
 
 
 def test_memblock_resource_descriptor_records_actual_type():
-    """The descriptor records the memblock's real type and layer geometry;
-    User-block resolution happens later, in _collect_resources."""
+    """The descriptor records the memblock's real type, layer geometry and
+    device_ids; User-block resolution happens later, in _collect_resources."""
     LayerType = nve_layers.LayerType
     for mb in (nve.MemBlockType.NVL, nve.MemBlockType.Managed,
-               nve.MemBlockType.Host, nve.MemBlockType.Linear,
-               nve.MemBlockType.User):
+               nve.MemBlockType.Linear, nve.MemBlockType.User):
         desc = _memblock_resource_descriptor(
             _StubMemblockModule(LayerType.LinearUVM, mb))
         assert desc["type"] == mb.name
         assert desc["row_elements"] == EMB_SIZE
         assert desc["num_rows"] == NUM_EMB
         assert "float32" in desc["dtype"]
+        if mb == nve.MemBlockType.User:
+            assert "device_ids" not in desc, "User blocks are placed by _collect_resources"
+        else:
+            assert desc["device_ids"] == [0]
+    desc = _memblock_resource_descriptor(
+        _StubMemblockModule(LayerType.HostLayer, nve.MemBlockType.Host, device_ids=()))
+    assert desc["type"] == "Host" and desc["device_ids"] == []
     print("PASS: memblock resource descriptor records the actual type")
+
+
+def test_memblock_resource_descriptor_host_linear_as_host():
+    """B16: a host LinearMemBlock is recorded as Host, which every loader since
+    26.05 rebuilds on the host."""
+    desc = _memblock_resource_descriptor(_StubMemblockModule(
+        nve_layers.LayerType.HostLayer, nve.MemBlockType.Linear, device_ids=()))
+    assert desc["type"] == "Host"
+    assert desc["device_ids"] == []
 
 
 def test_memblock_resource_descriptor_rejects_unserializable_type():
@@ -741,15 +745,16 @@ def test_collect_resources_resolves_user_blocks():
     This exercises the full descriptor -> finalize path; the unit test above
     only covers _gcd_memblock_type in isolation.
     """
-    # A GPULayer with auto-allocated storage is backed by a UserMemBlock.
+    # A GPULayer with auto-allocated storage owns a device LinearMemBlock.
     model = SimpleModel(layer_type=nve_layers.LayerType.GPULayer)
-    assert model.emb.memblock_type == nve.MemBlockType.User, "precondition"
+    assert model.emb.memblock_type == nve.MemBlockType.Linear, \
+        "auto GPULayer storage must be a LinearMemBlock"
 
     resources, _, refs = _collect_resources(model)
-    mb_type = resources["memblocks"][refs["emb"]]["type"]
-    assert mb_type == nve.MemBlockType.Linear.name, \
-        f"User block on GPULayer must resolve to Linear, got {mb_type}"
-    assert "User" not in mb_type
+    desc = resources["memblocks"][refs["emb"]]
+    assert desc["type"] == nve.MemBlockType.Linear.name, \
+        f"auto GPULayer block must export as Linear, got {desc['type']}"
+    assert desc["device_ids"] == [model.emb.device_index]
 
     # A UserMemBlock shared by two GPULayers: single ref, still resolves.
     dev_t = torch.empty(NUM_EMB, EMB_SIZE, dtype=torch.float32, device=DEVICE)
@@ -767,24 +772,20 @@ def test_collect_resources_resolves_user_blocks():
     print("PASS: _collect_resources resolves User blocks to serializable types")
 
 
-def test_host_layer_user_block_roundtrip():
-    """HostLayer with an (auto) UserMemBlock must export as 'Host' and reload as
-    a HostMemBlock reproducing the original weights.
+def test_host_layer_default_block_roundtrip():
+    """HostLayer with auto-allocated storage owns a HostMemBlock; it must export
+    as 'Host' and reload as a HostMemBlock reproducing the original weights.
 
-    test_export_and_load_gpu covers GPULayer User->Linear and
-    test_shared_memblock_within_model covers Managed; the HostLayer User->Host
-    default case had no dedicated round-trip. Note the existing
-    test_host_layer_cpu_export_load_roundtrip loads on device='cpu', which builds
-    a HostMemBlock via the cpu shortcut regardless of the serialized type — so it
-    does not actually pin down the User->Host resolution. The metadata assertion
-    below does.
+    Note test_host_layer_cpu_export_load_roundtrip loads on device='cpu', which
+    builds a HostMemBlock via the cpu shortcut regardless of the serialized type,
+    so it does not pin down the serialized type. The metadata assertion below does.
     """
     num_emb, emb_size = 512, 8
     weight = (torch.arange(num_emb, dtype=torch.float32)
               .unsqueeze(1).expand(num_emb, emb_size).contiguous())
     model = make_host_layer_model(num_emb, emb_size, weight, DEVICE)
-    assert model.emb.memblock_type == nve.MemBlockType.User, \
-        "precondition: auto HostLayer storage is a UserMemBlock"
+    assert model.emb.memblock_type == nve.MemBlockType.Host, \
+        "auto HostLayer storage must be a HostMemBlock"
 
     with tempfile.TemporaryDirectory() as save_dir:
         save_nve(model, save_dir)
@@ -792,9 +793,8 @@ def test_host_layer_user_block_roundtrip():
         with open(os.path.join(save_dir, "metadata.json")) as f:
             meta = json.load(f)
         ref = meta["layers"][0]["storage_ref"]
-        # The resolution under test: a HostLayer's User block serializes as Host.
         assert meta["resources"]["memblocks"][ref]["type"] == nve.MemBlockType.Host.name, \
-            "HostLayer User block must serialize as Host (not User/Managed)"
+            "auto HostLayer block must serialize as Host"
 
         layers = load_nve_layers(save_dir, device=torch.device("cpu"))
         assert len(layers) == 1
@@ -804,7 +804,7 @@ def test_host_layer_user_block_roundtrip():
         out = layers[0](keys)
         assert out.device.type == "cpu"
         assert torch.equal(out, weight[keys]), "reloaded weights must match"
-    print("PASS: HostLayer UserMemBlock round-trips as HostMemBlock with weights")
+    print("PASS: auto HostLayer HostMemBlock round-trips with weights")
 
 
 def test_host_layer_cuda_aot_roundtrip():
@@ -880,6 +880,241 @@ def test_build_memblock_unsupported_type_raises():
             {**cfg, "type": mb.name}, 0, "cuda")
         assert blk.get_type() == mb
     print("PASS: unsupported memblock type raises on load")
+
+
+# ---------------------------------------------------------------------------
+# B16: memblock host/device placement survives export
+# ---------------------------------------------------------------------------
+
+F32 = nve.DataType_t.Float32
+
+
+def _cur_gpu():
+    return torch.cuda.current_device()
+
+
+def _rows():
+    """Row i holds the value i."""
+    return (torch.arange(NUM_EMB, dtype=torch.float32)
+            .unsqueeze(1).expand(NUM_EMB, EMB_SIZE).contiguous())
+
+
+def _layer(layer_type, storage=None, weight_init=None, device=DEVICE):
+    kwargs = {"gpu_cache_size": GPU_CACHE} if layer_type == nve_layers.LayerType.LinearUVM else {}
+    return nve_layers.NVEmbedding(NUM_EMB, EMB_SIZE, torch.float32, layer_type=layer_type,
+                                  storage=storage, weight_init=weight_init,
+                                  optimize_for_training=False, device=device, **kwargs)
+
+
+class _OneLayer(torch.nn.Module):
+    def __init__(self, emb):
+        super().__init__()
+        self.emb = emb
+
+    def forward(self, keys):
+        return self.emb(keys)
+
+
+def _memblock_desc(meta, layer_index=0):
+    return meta["resources"]["memblocks"][meta["layers"][layer_index]["storage_ref"]]
+
+
+def _read_meta(save_dir):
+    with open(os.path.join(save_dir, "metadata.json")) as f:
+        return json.load(f)
+
+
+def _write_meta(save_dir, meta):
+    with open(os.path.join(save_dir, "metadata.json"), "w") as f:
+        json.dump(meta, f)
+
+
+def _check_rows(layer, device=DEVICE):
+    keys = torch.tensor([0, 5, 17, NUM_EMB - 1], dtype=torch.int64, device=device)
+    assert torch.equal(layer(keys).cpu(), _rows()[keys.cpu()]), "reloaded weights must match"
+
+
+def test_memblock_device_ids_property():
+    gpu = _cur_gpu()
+    assert nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32).device_ids == []
+    assert nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32, gpu).device_ids == [gpu]
+    assert nve.HostMemBlock(EMB_SIZE, NUM_EMB, F32).device_ids == []
+    assert nve.ManagedMemBlock(EMB_SIZE, NUM_EMB, F32, [gpu]).device_ids == [gpu]
+    assert nve.NVLMemBlock(EMB_SIZE, NUM_EMB, F32, [gpu]).device_ids == [gpu]
+    t = torch.empty(NUM_EMB, EMB_SIZE, device=DEVICE)
+    assert not hasattr(nve.UserMemBlock(t.data_ptr(), t.nbytes), "device_ids"), \
+        "User blocks have no device_ids (empty would wrongly mean host)"
+
+
+@pytest.mark.parametrize("layer_type", [nve_layers.LayerType.HostLayer,
+                                        nve_layers.LayerType.LinearUVM])
+@pytest.mark.parametrize("strip_device_ids", [False, True], ids=["new", "no_device_ids"])
+def test_host_linear_memblock_roundtrip(layer_type, strip_device_ids):
+    """A host LinearMemBlock is exported as Host and reloads on the host on cuda.
+    Without device_ids (what a 26.07-26.11 loader sees) it still loads on the host."""
+    storage = nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # LinearUVM + LinearMemBlock warns
+        model = _OneLayer(_layer(layer_type, storage, _rows()))
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        meta = _read_meta(save_dir)
+        desc = _memblock_desc(meta)
+        assert desc["type"] == "Host" and desc["device_ids"] == []
+        if strip_device_ids:
+            del desc["device_ids"]
+            _write_meta(save_dir, meta)
+        layers = load_nve_layers(save_dir, device=DEVICE)
+        assert layers[0].storage.get_type() == nve.MemBlockType.Host
+        _check_rows(layers[0])
+
+
+def test_device_linear_memblock_roundtrip():
+    gpu = _cur_gpu()
+    model = _OneLayer(_layer(nve_layers.LayerType.GPULayer,
+                             nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32, gpu), _rows()))
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        desc = _memblock_desc(_read_meta(save_dir))
+        assert desc["type"] == "Linear" and desc["device_ids"] == [gpu]
+        layers = load_nve_layers(save_dir, device=DEVICE)
+        assert layers[0].storage.get_type() == nve.MemBlockType.Linear
+        assert layers[0].storage.device_ids == [gpu]
+        _check_rows(layers[0])
+
+
+def test_build_linear_memblock_device_ids_bit():
+    """Only whether device_ids is empty matters; the GPU comes from the load device."""
+    cfg = {"type": "Linear", "row_elements": EMB_SIZE, "num_rows": 64, "dtype": "float32"}
+    assert _build_memblock_from_descriptor({**cfg, "device_ids": []}, 0, "cuda").device_ids == []
+    assert _build_memblock_from_descriptor({**cfg, "device_ids": [5]}, 0, "cuda").device_ids == [0]
+    # 26.07-26.11 exports (no field) keep the old "Linear -> GPU" rebuild.
+    assert _build_memblock_from_descriptor(cfg, 0, "cuda").device_ids == [0]
+
+
+def test_user_block_placement_from_pointer():
+    """Where a UserMemBlock's pointer lives decides its type and device_ids."""
+    LT = nve_layers.LayerType
+    gpu = _cur_gpu()
+
+    def desc_of(model):
+        resources, _, refs = _collect_resources(model)
+        d = resources["memblocks"][refs["emb"]]
+        return d["type"], d["device_ids"]
+
+    # Device tensor (GPULayer default) -> Linear on its GPU.
+    assert desc_of(SimpleModel(layer_type=LT.GPULayer)) == ("Linear", [gpu])
+    # Pinned host tensor (HostLayer default) -> Host.
+    assert desc_of(make_host_layer_model(NUM_EMB, EMB_SIZE, _rows(), DEVICE)) == ("Host", [])
+    # Pinned host tensor under a GPULayer -> Host: the pointer decides, not the layer type.
+    pinned = _rows().pin_memory()
+    assert desc_of(_OneLayer(_layer(LT.GPULayer, nve.UserMemBlock(pinned.data_ptr(), pinned.nbytes)))) \
+        == ("Host", [])
+    # Managed memory -> Managed, recording the sharing layers' devices.
+    managed = nve.ManagedMemBlock(EMB_SIZE, NUM_EMB, F32, [gpu])
+    user_managed = nve.UserMemBlock(managed.get_handle(), managed.get_size_in_bytes())
+    assert desc_of(_OneLayer(_layer(LT.LinearUVM, user_managed))) == ("Managed", [gpu])
+    # Pageable host memory (cpu HostLayer, not pinned) -> layer-type fallback: Host.
+    assert desc_of(make_host_layer_model(NUM_EMB, EMB_SIZE, _rows(), torch.device("cpu"))) \
+        == ("Host", [])
+
+
+def test_gpu_layer_on_pinned_host_user_block_roundtrip():
+    """A GPULayer over pinned host memory reloads over host memory, not on the GPU."""
+    pinned = _rows().pin_memory()
+    model = _OneLayer(_layer(nve_layers.LayerType.GPULayer,
+                             nve.UserMemBlock(pinned.data_ptr(), pinned.nbytes)))
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        layers = load_nve_layers(save_dir, device=DEVICE)
+        assert layers[0].storage.get_type() == nve.MemBlockType.Host
+        _check_rows(layers[0])
+
+
+def test_host_layer_on_device_user_block_export_raises():
+    dev = _rows().to(DEVICE)
+    shared = nve.UserMemBlock(dev.data_ptr(), dev.nbytes)
+    model = TwoLayerModel(_layer(nve_layers.LayerType.GPULayer, shared),
+                          _layer(nve_layers.LayerType.HostLayer, shared))
+    with pytest.raises(ValueError, match="HostLayer whose storage is device memory"):
+        _collect_resources(model)
+
+
+@pytest.mark.parametrize("order", ["gpu_first", "uvm_first"])
+def test_shared_device_block_roundtrip_any_order(order):
+    """The first layer sharing a block writes and loads its weight file. A LinearUVM layer
+    must handle a device table like GPULayer does, or export fails with EFAULT."""
+    LT = nve_layers.LayerType
+    dev = _rows().to(DEVICE)
+    shared = nve.UserMemBlock(dev.data_ptr(), dev.nbytes)
+    types = [LT.GPULayer, LT.LinearUVM]
+    if order == "uvm_first":
+        types.reverse()
+    model = TwoLayerModel(*(_layer(t, shared) for t in types))
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        assert len(os.listdir(os.path.join(save_dir, "weights"))) == 1
+        layers = load_nve_layers(save_dir, device=DEVICE)
+        assert [l.layer_type for l in layers] == types
+        assert layers[0].storage is layers[1].storage
+        for layer in layers:
+            _check_rows(layer)
+
+
+def test_linear_uvm_on_device_linear_memblock_roundtrip():
+    """LinearUVM alone over a device LinearMemBlock (discouraged, but legal) round-trips."""
+    with pytest.warns(UserWarning, match="ManagedMemBlock"):
+        layer = _layer(nve_layers.LayerType.LinearUVM,
+                       nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32, _cur_gpu()), _rows())
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(_OneLayer(layer), save_dir)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            layers = load_nve_layers(save_dir, device=DEVICE)
+        assert layers[0].storage.device_ids == [_cur_gpu()]
+        _check_rows(layers[0])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+def test_user_block_on_other_gpu_reloads_on_load_device():
+    """A block on GPU0 read by a layer on GPU1 records GPU0, but reloads on the load
+    device: the saved ids never pick the GPU."""
+    table = _rows().to("cuda:0")
+    gpu1 = torch.device("cuda", 1)
+    model = _OneLayer(_layer(nve_layers.LayerType.GPULayer,
+                             nve.UserMemBlock(table.data_ptr(), table.nbytes), device=gpu1))
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        desc = _memblock_desc(_read_meta(save_dir))
+        assert desc["type"] == "Linear" and desc["device_ids"] == [0]
+        layers = load_nve_layers(save_dir, device=gpu1)
+        assert layers[0].storage.device_ids == [1]
+        _check_rows(layers[0], device=gpu1)
+
+
+def test_linear_uvm_linear_memblock_warns():
+    with pytest.warns(UserWarning, match="ManagedMemBlock"):
+        _layer(nve_layers.LayerType.LinearUVM, nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32))
+
+
+def test_host_layer_rejects_device_linear_memblock():
+    with pytest.raises(ValueError, match="host-accessible"):
+        _layer(nve_layers.LayerType.HostLayer,
+               nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32, _cur_gpu()))
+    # A host one is still accepted.
+    _layer(nve_layers.LayerType.HostLayer, nve.LinearMemBlock(EMB_SIZE, NUM_EMB, F32))
+
+
+def test_load_host_layer_on_device_linear_raises():
+    """A file placing a HostLayer's block on the device fails clearly, not with a segfault."""
+    model = make_host_layer_model(NUM_EMB, EMB_SIZE, _rows(), DEVICE)
+    with tempfile.TemporaryDirectory() as save_dir:
+        save_nve(model, save_dir)
+        meta = _read_meta(save_dir)
+        _memblock_desc(meta).update({"type": "Linear", "device_ids": [0]})
+        _write_meta(save_dir, meta)
+        with pytest.raises(ValueError, match="host-accessible"):
+            load_nve_layers(save_dir, device=DEVICE)
 
 
 @requires_custom_remote
@@ -1031,7 +1266,9 @@ def test_embed_config_roundtrip():
               # test_host_cpu.py); empty is legal everywhere and round-trips
               "default_embedding": [],
               # True is HostLayer-only (covered by test_host_cpu.py)
-              "disable_threadpool": False}
+              "disable_threadpool": False,
+              # used by pooled lookups only; NVEmbedding stores it too
+              "bounds_check_mode": "warning"}
 
     # Cover both NVEmbedding and the bag path (which forwards config separately).
     emb = nve_layers.NVEmbedding(
@@ -1083,6 +1320,55 @@ def test_future_version_raises():
     print("PASS: future schema version raises RuntimeError")
 
 
+def _downgrade_metadata_to_v2(save_dir):
+    """Rewrites a v3 export's metadata.json as the v2 writer produced it (no "collections")."""
+    path = os.path.join(save_dir, "metadata.json")
+    with open(path) as f:
+        meta = json.load(f)
+    assert meta["version"] == 3 and meta["collections"] == []
+    meta["version"] = 2
+    del meta["collections"]
+    with open(path, "w") as f:
+        json.dump(meta, f)
+
+
+@pytest.mark.parametrize("loader", ["load_nve_layers", "load", "load_aot"])
+def test_v2_backward_compat_load(loader):
+    """A v2 metadata.json (pre-collections) still loads through every loader."""
+    num_emb, emb_size, gpu_cache = 512, 8, 1024 * 1024
+    shared_mb = nve.ManagedMemBlock(emb_size, num_emb, nve.DataType_t.Float32,
+                                    [torch.cuda.current_device()])
+    layers = [nve_layers.NVEmbedding(num_emb, emb_size, torch.float32,
+                                     nve_layers.LayerType.LinearUVM, gpu_cache_size=gpu_cache,
+                                     storage=shared_mb, optimize_for_training=False,
+                                     device=DEVICE)
+              for _ in range(2)]
+    layers[0].weight.data.copy_(torch.randn(num_emb, emb_size, device=DEVICE))
+    model = TwoLayerModel(*layers)
+    keys = torch.randint(0, num_emb, (32,), device=DEVICE, dtype=torch.int64)
+    expected = model(keys)
+
+    with tempfile.TemporaryDirectory() as save_dir:
+        if loader == "load_aot":
+            export_aot(model, (keys,), save_dir)
+        else:
+            nve_export(model, (keys,), save_dir)
+        _downgrade_metadata_to_v2(save_dir)
+
+        if loader == "load_nve_layers":
+            loaded = load_nve_layers(save_dir)
+            assert len(loaded) == 2
+            assert loaded[0].storage is loaded[1].storage
+            actual = loaded[0](keys) + loaded[1](keys)
+        elif loader == "load":
+            module, loaded = nve_load(save_dir)
+            actual = module(keys)
+        else:
+            aot_loader, loaded = load_aot(save_dir)
+            actual = aot_loader.run([keys])[0]
+        torch.testing.assert_close(actual, expected)
+
+
 def test_v1_legacy_load():
     """A v1 (flat array) metadata.json still loads correctly."""
     num_emb, emb_size, gpu_cache = 256, 8, 512 * 1024
@@ -1100,7 +1386,7 @@ def test_v1_legacy_load():
         save_dir = os.path.join(tmpdir, "export")
         save_nve(model, save_dir)
 
-        # Read the v2 metadata and convert it to a v1 flat array manually
+        # Read the exported metadata and convert it to a v1 flat array manually
         with open(os.path.join(save_dir, "metadata.json")) as f:
             meta_v2 = json.load(f)
 
@@ -1322,13 +1608,12 @@ if __name__ == "__main__":
     test_export_config_nve_parameter_server()
     test_plugin_ps_export_config()
     test_plugin_ps_export_load_roundtrip()
-    test_v2_metadata_schema()
     test_shared_memblock_within_model()
     test_memblock_resource_descriptor_records_actual_type()
     test_memblock_resource_descriptor_rejects_unserializable_type()
     test_gcd_memblock_type()
     test_collect_resources_resolves_user_blocks()
-    test_host_layer_user_block_roundtrip()
+    test_host_layer_default_block_roundtrip()
     test_build_memblock_unsupported_type_raises()
     test_future_version_raises()
     test_v1_legacy_load()

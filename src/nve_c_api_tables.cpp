@@ -155,6 +155,10 @@ nve_status_t nve_table_find(
   if (n > 0 && !keys) {
     return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "keys must not be NULL when n > 0");
   }
+  if (n == 0) {
+    // Nothing to find; staging the zero-size outputs below would fail on a fresh context.
+    return NVE_SUCCESS;
+  }
   NVE_C_TRY
     const auto key_size = table->ptr->get_key_size();
     const auto keys_buffer_size = static_cast<size_t>(n * key_size);
@@ -206,6 +210,9 @@ nve_status_t nve_table_insert(
   if (n > 0 && !keys) {
     return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "keys must not be NULL when n > 0");
   }
+  if (n > 0 && !values) {
+    return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "values must not be NULL when n > 0");
+  }
   NVE_C_TRY
     const auto key_size = table->ptr->get_key_size();
     const auto keys_buffer_size = static_cast<size_t>(n * key_size);
@@ -231,6 +238,9 @@ nve_status_t nve_table_update(
   }
   if (n > 0 && !keys) {
     return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "keys must not be NULL when n > 0");
+  }
+  if (n > 0 && !values) {
+    return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "values must not be NULL when n > 0");
   }
   NVE_C_TRY
     const auto key_size = table->ptr->get_key_size();
@@ -258,6 +268,9 @@ nve_status_t nve_table_update_accumulate(
   }
   if (n > 0 && !keys) {
     return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "keys must not be NULL when n > 0");
+  }
+  if (n > 0 && !updates) {
+    return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, "updates must not be NULL when n > 0");
   }
   NVE_C_TRY
     const auto key_size = table->ptr->get_key_size();

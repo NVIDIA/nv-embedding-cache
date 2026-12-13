@@ -418,29 +418,20 @@ public:
 private:
     mutable std::mutex tags_snapshot_mutex_; // guards h_tags_ while get_keys_stored_in_cache stages the device tags
 
-    ECError invalidate_tags_and_sync(const ModifyContext* context,
+    // Throws ECException on failure; callers must not write data or tags after a failed sync.
+    void invalidate_tags_and_sync(const ModifyContext* context,
                                   size_t num_entries,
                                   TagT* tags,
                                   IECEvent* sync_event,
                                   cudaStream_t stream) {
-        try 
-        {
-            
-            CACHE_CUDA_ERR_CHK_AND_THROW((call_tag_invalidate_kernel<IndexT, TagT>(context->d_list, static_cast<uint32_t>(num_entries), tags, this->config_.sentinel_key, stream)));
+        CACHE_CUDA_ERR_CHK_AND_THROW((call_tag_invalidate_kernel<IndexT, TagT>(context->d_list, static_cast<uint32_t>(num_entries), tags, this->config_.sentinel_key, stream)));
 
-            CACHE_CUDA_ERR_CHK_AND_THROW(cudaStreamSynchronize(stream));  
-            {
-                typename EmbedCacheSA<IndexT, TagT>::WriteLock lock(this->custom_flow_mutex_); // this will prevent invalidation while custom flow is running and avoid multiple invalidations
-                CHECK_ERR_AND_THROW(sync_event->event_record());
-            }
-            CHECK_ERR_AND_THROW(sync_event->event_wait_stream(stream));
-
-            return ECERROR_SUCCESS;
-        }
-        catch(const ECException& e)
+        CACHE_CUDA_ERR_CHK_AND_THROW(cudaStreamSynchronize(stream));
         {
-            LOG_ERROR_AND_RETURN(e);
+            typename EmbedCacheSA<IndexT, TagT>::WriteLock lock(this->custom_flow_mutex_); // this will prevent invalidation while custom flow is running and avoid multiple invalidations
+            CHECK_ERR_AND_THROW(sync_event->event_record());
         }
+        CHECK_ERR_AND_THROW(sync_event->event_wait_stream(stream));
     }
 
     virtual size_t get_extra_device_alloc_size(uint64_t num_tables, uint64_t num_sets) const override

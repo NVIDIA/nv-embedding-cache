@@ -18,8 +18,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <future>
 #include <thread>
+#include <vector>
+#include <stdexcept>
+#include <memory>
 #include <thread_pool.hpp>
 
 using namespace std::chrono_literals;
@@ -136,13 +141,83 @@ TEST(NumaThreadPool, Init) {
   EXPECT_EQ(2, tp->num_workers());
 }
 
-const nlohmann::json tp_conf{R"({
+// execute_n must not rethrow a task's exception while sibling tasks are still running: they may
+// reference the caller's stack. Task 0 fails at once; the others finish 100 ms later.
+static std::function<void(int64_t)> throwing_task(const std::shared_ptr<std::atomic<int64_t>>& finished) {
+  return [finished](const int64_t idx) {
+    if (idx == 0) {
+      throw std::runtime_error("task 0 failed");
+    }
+    std::this_thread::sleep_for(0.1s);
+    finished->fetch_add(1);
+  };
+}
+
+TEST(SimpleThreadPool, ExecuteWaitsForAllTasksBeforeRethrow) {
+  thread_pool_ptr_t tp{create_thread_pool(R"({"name": "tp", "num_workers": 4})"_json)};
+  constexpr int64_t num_tasks{8};
+  auto finished = std::make_shared<std::atomic<int64_t>>(0);
+  EXPECT_THROW(tp->execute_n(0, num_tasks, throwing_task(finished)), std::runtime_error);
+  EXPECT_EQ(finished->load(), num_tasks - 1);
+}
+
+// More outer tasks than workers, each running a nested execute_n on the same pool: every worker
+// blocks in an outer task, so the inner tasks only finish because their callers run them.
+static void expect_nested_execute_completes(const thread_pool_ptr_t& tp,
+                                            const std::vector<int64_t>& workgroups) {
+  const int64_t num_outer{tp->num_workers() + 2};
+  constexpr int64_t num_inner{8};
+  std::vector<std::atomic<int64_t>> done(to_uint(num_outer));
+  const auto outer = [&](const int64_t i) {
+    const auto inner = [&done, i](int64_t) {
+      std::this_thread::sleep_for(1ms);
+      done[to_uint(i)].fetch_add(1);
+    };
+    if (workgroups.empty()) {
+      tp->execute_n(0, num_inner, inner);
+    } else {
+      tp->execute_n(0, num_inner, inner, workgroups, 1);
+    }
+  };
+  if (workgroups.empty()) {
+    tp->execute_n(0, num_outer, outer);
+  } else {
+    tp->execute_n(0, num_outer, outer, workgroups, 1);
+  }
+  for (const std::atomic<int64_t>& d : done) {
+    EXPECT_EQ(d.load(), num_inner);
+  }
+}
+
+TEST(SimpleThreadPool, NestedExecuteSingleWorker) {
+  expect_nested_execute_completes(
+      create_thread_pool(R"({"name": "tp", "num_workers": 1})"_json), {});
+}
+
+// A non-worker caller runs tasks too: with the only worker blocked, it runs all of them.
+TEST(SimpleThreadPool, ExternalCallerRunsTasks) {
+  thread_pool_ptr_t tp{create_thread_pool(R"({"name": "tp", "num_workers": 1})"_json)};
+  std::promise<void> release;
+  auto blocker = tp->submit([gate = release.get_future().share()] { gate.wait(); });
+
+  constexpr int64_t num_tasks{4};
+  std::vector<std::thread::id> ran_on(to_uint(num_tasks));
+  tp->execute_n(0, num_tasks, [&ran_on](int64_t i) { ran_on[to_uint(i)] = std::this_thread::get_id(); });
+  for (const std::thread::id& id : ran_on) {
+    EXPECT_EQ(id, std::this_thread::get_id());
+  }
+  release.set_value();
+  await(blocker);
+}
+
+// `=`, not braces: brace-init from a json wraps it in a one-element array.
+const nlohmann::json tp_conf = R"({
   "implementation": "numa",
   "workgroups": [
     {"cpu_socket_index": 0, "numa_node_index": 0},
     {"cpu_socket_index": -1, "numa_node_index": 0}
   ]
-})"_json};
+})"_json;
 
 TEST(NumaThreadPool, SingleTask) {
   thread_pool_ptr_t tp{create_thread_pool(tp_conf)};
@@ -343,6 +418,148 @@ TEST(NumaThreadPool, MassiveQueuing) {
 
   for (size_t j{}; j != wave_size; ++j) {
     EXPECT_EQ(acc[j], j * num_waves * num_feeders);
+  }
+}
+
+TEST(NumaThreadPool, ExecuteWaitsForAllTasksBeforeRethrow) {
+  thread_pool_ptr_t tp{create_thread_pool(tp_conf)};
+  ASSERT_GE(tp->num_workgroups(), 2);  // exercise the multi-workgroup execute_n overload
+  constexpr int64_t num_tasks{8};
+  auto finished = std::make_shared<std::atomic<int64_t>>(0);
+  const std::vector<int64_t> workgroups{0, 1};
+  EXPECT_THROW(tp->execute_n(0, num_tasks, throwing_task(finished), workgroups, 1), std::runtime_error);
+  EXPECT_EQ(finished->load(), num_tasks - 1);
+}
+
+// One worker per workgroup: nested calls finish only because the worker callers claim tasks.
+const nlohmann::json small_tp_conf = R"({
+  "implementation": "numa",
+  "workgroups": [
+    {"cpu_socket_index": -1, "numa_node_index": 0, "num_workers": 1},
+    {"cpu_socket_index": -1, "numa_node_index": 0, "num_workers": 1}
+  ]
+})"_json;
+
+TEST(NumaThreadPool, NestedExecuteSmallWorkgroups) {
+  expect_nested_execute_completes(create_thread_pool(small_tp_conf), {});
+  expect_nested_execute_completes(create_thread_pool(small_tp_conf), {0, 1});
+}
+
+// A non-worker caller only waits, so every task runs on a (NUMA-bound) worker.
+TEST(NumaThreadPool, ExternalCallerOnlyWaits) {
+  thread_pool_ptr_t tp{create_thread_pool(small_tp_conf)};
+  constexpr int64_t num_tasks{16};
+  std::vector<std::thread::id> ran_on(to_uint(num_tasks));
+  const auto record = [&ran_on](int64_t i) { ran_on[to_uint(i)] = std::this_thread::get_id(); };
+  for (const bool multi_workgroup : {false, true}) {
+    std::fill(ran_on.begin(), ran_on.end(), std::this_thread::get_id());
+    if (multi_workgroup) {
+      tp->execute_n(0, num_tasks, record, std::vector<int64_t>{0, 1}, 2);
+    } else {
+      tp->execute_n(0, num_tasks, record, 1);
+    }
+    for (const std::thread::id& id : ran_on) {
+      EXPECT_NE(id, std::this_thread::get_id()) << "multi_workgroup " << multi_workgroup;
+    }
+  }
+}
+
+// Any NVE pool worker claims, not only this pool's: a SimpleThreadPool task finishes a call into
+// a NumaThreadPool whose only workers are blocked.
+TEST(NumaThreadPool, OtherPoolWorkerCallerRunsTasks) {
+  thread_pool_ptr_t numa{create_thread_pool(small_tp_conf)};
+  thread_pool_ptr_t simple{create_thread_pool(R"({"name": "tp", "num_workers": 1})"_json)};
+  std::promise<void> release;
+  const std::shared_future<void> gate{release.get_future().share()};
+  std::vector<ThreadPool::result_type> blockers;
+  for (int64_t wg{}; wg < numa->num_workgroups(); ++wg) {
+    blockers.push_back(numa->submit([gate] { gate.wait(); }, wg));
+  }
+
+  std::atomic<int64_t> done{0};
+  auto caller = simple->submit([&] {
+    numa->execute_n(0, 8, [&done](int64_t) { done.fetch_add(1); }, std::vector<int64_t>{0, 1}, 1);
+  });
+  const bool finished{caller.wait_for(10s) == std::future_status::ready};
+  release.set_value();
+  await(caller);
+  await(blockers.begin(), blockers.end());
+  EXPECT_TRUE(finished);
+  EXPECT_EQ(done.load(), 8);
+}
+
+// Forwards to a pool and records how many tasks each submit_n queues per workgroup.
+class SubmitRecordingPool final : public ThreadPool {
+ public:
+  explicit SubmitRecordingPool(thread_pool_ptr_t inner)
+      : ThreadPool(ThreadPoolConfig{}),
+        submitted(to_uint(inner->num_workgroups())),
+        inner_(std::move(inner)) {}
+
+  std::vector<int64_t> submitted;
+
+  int64_t num_workers() const noexcept override { return inner_->num_workers(); }
+  int64_t num_workgroups() const noexcept override { return inner_->num_workgroups(); }
+  int64_t workgroup_num_workers(int64_t workgroup) const noexcept override {
+    return inner_->workgroup_num_workers(workgroup);
+  }
+  result_type submit(task_type task, int64_t workgroup) override {
+    return inner_->submit(std::move(task), workgroup);
+  }
+  int64_t submit_n(int64_t task_idx, int64_t num_tasks, const indexed_task_type& task,
+                   result_type* results, int64_t workgroup) override {
+    submitted[to_uint(workgroup)] += num_tasks;  // Only called from the test thread.
+    return inner_->submit_n(task_idx, num_tasks, task, results, workgroup);
+  }
+
+ private:
+  thread_pool_ptr_t inner_;
+};
+
+// Each workgroup gets at most as many helpers as it has workers, not as the whole pool has.
+TEST(NumaThreadPool, HelpersCappedByWorkgroupWorkers) {
+  const nlohmann::json conf = R"({
+    "implementation": "numa",
+    "workgroups": [
+      {"cpu_socket_index": -1, "numa_node_index": 0, "num_workers": 1},
+      {"cpu_socket_index": -1, "numa_node_index": 0, "num_workers": 2}
+    ]
+  })"_json;
+  thread_pool_ptr_t numa{create_thread_pool(conf)};
+  EXPECT_EQ(numa->num_workers(), 3);
+  EXPECT_EQ(numa->workgroup_num_workers(0), 1);
+  EXPECT_EQ(numa->workgroup_num_workers(1), 2);
+  EXPECT_EQ(numa->workgroup_num_workers(2), 0);
+
+  SubmitRecordingPool tp{numa};
+  constexpr int64_t num_tasks{100};
+  std::atomic<int64_t> done{0};
+  tp.execute_n(0, num_tasks, [&done](int64_t) { done.fetch_add(1); }, std::vector<int64_t>{0, 1}, 1);
+  EXPECT_EQ(done.load(), num_tasks);
+  EXPECT_EQ(tp.submitted, (std::vector<int64_t>{1, 2}));
+}
+
+// Every task runs exactly once, whatever the burst size, workgroup list or partial last burst.
+TEST(NumaThreadPool, ExecuteWorkgroupsRunsEachTaskOnce) {
+  thread_pool_ptr_t tp{create_thread_pool(tp_conf)};
+  ASSERT_GE(tp->num_workgroups(), 2);  // exercise the multi-workgroup execute_n overload
+  const std::vector<std::vector<int64_t>> workgroup_lists{{0, 1}, {1, 0, 1}, {0, 1, 2, 3}};
+  for (const std::vector<int64_t>& workgroups : workgroup_lists) {
+    for (const int64_t num_tasks : {1, 2, 7, 37, 100}) {
+      for (const int64_t tasks_per_workgroup : {0, 1, 3, 8, 200}) {
+        constexpr int64_t first_idx{5};
+        std::vector<std::atomic<int64_t>> hits(to_uint(num_tasks));
+        const int64_t next = tp->execute_n(
+            first_idx, num_tasks, [&hits](int64_t i) { hits[to_uint(i - first_idx)].fetch_add(1); },
+            workgroups, tasks_per_workgroup);
+        EXPECT_EQ(next, first_idx + num_tasks);
+        for (size_t i{}; i < hits.size(); ++i) {
+          EXPECT_EQ(hits[i].load(), 1) << "task " << i << " of " << num_tasks << ", burst "
+                                       << tasks_per_workgroup << ", " << workgroups.size()
+                                       << " workgroups";
+        }
+      }
+    }
   }
 }
 

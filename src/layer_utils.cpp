@@ -117,10 +117,14 @@ void AutoInsertHandler::auto_insert(
     collection_is_uvm_ = collection_is_uvm_ || insert_from_uvm;
     // In UVM mode the pooling output_stride legitimately differs from the row-size stride a non-pooled
     // collection started with - the collected per-key data is discarded so the stride is irrelevant.
-    NVE_CHECK_(collection_is_uvm_ || (output_stride == collected_output_stride_), "Output stride must be fixed during accumulation");
-
-    // collect keys (and data, unless in UVM mode)
-    collect_keys_and_data(keys_bw, output_bw, hitmask_bw, lookup_stream, num_keys);
+    if (!collection_is_uvm_ && (output_stride != collected_output_stride_)) {
+      // The collected rows are packed at the collection's stride: leave this lookup out of it.
+      NVE_LOG_WARNING_("Auto-insert skipped a lookup with output stride ", output_stride,
+                       " while collecting rows at stride ", collected_output_stride_);
+    } else {
+      // collect keys (and data, unless in UVM mode)
+      collect_keys_and_data(keys_bw, output_bw, hitmask_bw, lookup_stream, num_keys);
+    }
   } else if (--insert_freq_cnt_ < 0  && heuristic_->insert_needed(hitrate, static_cast<size_t>(table_id_))) {
     // start collecting
     collection_is_uvm_ = insert_from_uvm;
@@ -253,7 +257,11 @@ void AutoInsertHandler::launch_insert(
         insert_freq_cnt_ = min_insert_wait_;
         collected_keys_ = 0;
         collection_is_uvm_ = false;
+        // If this drops the last reference, the context is destroyed right here: its destructor must
+        // not wait on this very task's future.
+        LayerExecutionContext::running_task_ = &layer_ctx->parallel_task_res_.at(static_cast<size_t>(table_id_));
         layer_ctx.reset();
+        LayerExecutionContext::running_task_ = nullptr;
         insert_lock_.unlock();
       };
       try {
@@ -265,6 +273,11 @@ void AutoInsertHandler::launch_insert(
           uvm_insert_fn_(table_ctx, collected_keys_, std::move(insert_keys_bw));
         } else {
           table_->insert(table_ctx, collected_keys_, std::move(insert_keys_bw), output_stride, table_->get_max_row_size(), std::move(insert_output_bw));
+        }
+        // The insert can still be reading insert_keys_/insert_data_ on the modify stream (the cache's
+        // row copy waits for every lookup stream); finish it before the next collection reuses them.
+        if (layer_gpu_device_ >= 0) {
+          NVE_CHECK_(cudaStreamSynchronize(table_ctx->get_modify_stream()));
         }
       } catch (...) {
         cleanup();
@@ -324,6 +337,50 @@ int64_t get_lookup_output_rows(
       return pool_params->num_csr_offsets - 1;
     default:
       NVE_THROW_ARG_("Unsupported sparse type ", static_cast<uint32_t>(pool_params->sparse_type));
+  }
+}
+
+void copy_strided_rows_async(void* dst, const void* src, const int64_t num_rows,
+                             const int64_t row_bytes, const int64_t stride,
+                             const cudaStream_t stream) {
+  if (num_rows <= 0) return;
+  NVE_CHECK_ARG_(row_bytes > 0 && row_bytes <= stride, "Invalid row size ", row_bytes,
+                 " for stride ", stride);
+  NVE_CHECK_(cudaMemcpy2DAsync(dst, static_cast<size_t>(stride), src, static_cast<size_t>(stride),
+                               static_cast<size_t>(row_bytes), static_cast<size_t>(num_rows),
+                               cudaMemcpyDefault, stream));
+}
+
+void finish_empty_lookup(context_ptr_t& ctx, const EmbeddingLayerBase::PoolingParams* pool_params,
+                         DataType_t value_dtype, int64_t row_size, void* output,
+                         int64_t output_stride, float* hitrates) {
+  const int64_t output_rows = get_lookup_output_rows(0, pool_params);
+  if (output_rows > 0) {
+    NVE_CHECK_ARG_(output != nullptr, "Invalid output");
+    // Only CSR pooling has rows here: one decoded row of output_type per bag. Zero just those
+    // bytes, since a strided output may hold other data between rows.
+    const int64_t pooled_row_bytes =
+        (value_dtype == DataType_t::Unknown)
+            ? row_size
+            : row_num_elements(value_dtype, row_size) * dtype_size(pool_params->output_type);
+    const int64_t row_bytes = std::min(pooled_row_bytes, output_stride);
+    const cudaStream_t lookup_stream = ctx->get_lookup_stream();
+    const size_t output_buffer_size =
+        static_cast<size_t>(output_rows) * static_cast<size_t>(output_stride);
+    auto output_bw = std::make_shared<BufferWrapper<void>>(ctx, "output", output, output_buffer_size);
+    auto* output_host = static_cast<int8_t*>(output_bw->access_buffer(
+        cudaMemoryTypeUnregistered, /*copy_content=*/false, lookup_stream));
+    for (int64_t row = 0; row < output_rows; ++row) {
+      std::memset(output_host + row * output_stride, 0, static_cast<size_t>(row_bytes));
+    }
+    auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
+    if (final_output != nullptr && final_output != output) {
+      copy_strided_rows_async(output, final_output, output_rows, row_bytes, output_stride,
+                              lookup_stream);
+    }
+  }
+  if (hitrates) {
+    hitrates[0] = 1.f;  // vacuously, no key missed
   }
 }
 
@@ -397,8 +454,8 @@ void pool_gathered_host(context_ptr_t& ctx,
 
     auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
     if (final_output != nullptr && final_output != output) {
-      NVE_CHECK_(cudaMemcpyAsync(output, final_output, output_buffer_size, cudaMemcpyDefault,
-                                 lookup_stream));
+      copy_strided_rows_async(output, final_output, num_keys, min_output_stride, output_stride,
+                              lookup_stream);
     }
     return;
   }
@@ -419,8 +476,8 @@ void pool_gathered_host(context_ptr_t& ctx,
 
     auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
     if (final_output != nullptr && final_output != output) {
-      NVE_CHECK_(cudaMemcpyAsync(output, final_output, output_buffer_size, cudaMemcpyDefault,
-                                 lookup_stream));
+      copy_strided_rows_async(output, final_output, num_keys, min_output_stride, output_stride,
+                              lookup_stream);
     }
     return;
   }
@@ -450,16 +507,10 @@ void pool_gathered_host(context_ptr_t& ctx,
                                              /*copy_content=*/true, lookup_stream);
     num_bags = pool_params.num_csr_offsets - 1;
     NVE_CHECK_(num_bags >= 0, "Invalid CSR offsets");
-    // Enforce the CSR contract before the pooling kernel indexes the gathered rows:
-    // offsets must start at 0, be non-decreasing, and end with a sentinel equal to
-    // num_keys (torch's include_last_offset=True convention). A bad span would
-    // otherwise read outside the num_keys-row gather buffer.
+    // The offsets must start at 0 and end with a sentinel equal to num_keys (torch's
+    // include_last_offset=True convention). The pooling kernel clamps the bags in between to
+    // [0, num_keys], so a malformed one never reads outside the num_keys-row gather buffer.
     NVE_CHECK_ARG_(offsets_host[0] == 0, "CSR offsets must start at 0, got ", offsets_host[0]);
-    for (int64_t bag = 0; bag < num_bags; bag++) {
-      NVE_CHECK_ARG_(offsets_host[bag] <= offsets_host[bag + 1],
-                     "CSR offsets must be non-decreasing: offsets[", bag + 1, "] = ",
-                     offsets_host[bag + 1], " < offsets[", bag, "] = ", offsets_host[bag]);
-    }
     NVE_CHECK_ARG_(static_cast<int64_t>(offsets_host[num_bags]) == num_keys,
                    "CSR offsets must end with a trailing sentinel equal to the number of keys "
                    "(include_last_offset=True convention): got ", offsets_host[num_bags],
@@ -490,14 +541,14 @@ void pool_gathered_host(context_ptr_t& ctx,
 
   cpu_kernel_pooling_dispatch<KeyType>(ctx->get_thread_pool(), num_bags, row_width, gather_host, gather_stride,
                                        output_host, output_stride, effective_sparse, fixed_hotness,
-                                       offsets_host, pool_params.pooling_type, weights,
+                                       offsets_host, num_keys, pool_params.pooling_type, weights,
                                        pool_params.weight_type, in_dtype, out_dtype, max_tasks);
 
   // Push the host result back to the user buffer if it lives on device/managed memory.
   auto* final_output = output_bw->get_buffer(cudaMemoryTypeUnregistered);
   if (final_output != nullptr && final_output != output) {
-    NVE_CHECK_(cudaMemcpyAsync(output, final_output, output_buffer_size, cudaMemcpyDefault,
-                               lookup_stream));
+    copy_strided_rows_async(output, final_output, num_bags, min_output_stride, output_stride,
+                            lookup_stream);
   }
 }
 

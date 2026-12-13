@@ -58,6 +58,7 @@ Supported layer types are:
 | Hierarchical, two tiers | `--layer hierarchical --host_table nvhm\|rocksdb\|linear_file\|redis` | GPU cache + a host tier holding the whole table |
 | Hierarchical, three tiers | `--layer hierarchical --host_table nvhm --remote_table rocksdb\|linear_file\|redis` | GPU cache + host cache (`--host_load_factor`) + remote store |
 | Hierarchical, no GPU cache | any of the above with `--load_factor 0` | host tiers only, e.g. `linear_file` alone or an `nvhm` cache + `linear_file`; keys and output stay in host memory |
+| Host layer | `--layer host` | `HostEmbeddingLayer` over a `LinearHostTable`, table in a `HostMemBlock` (host memory), no GPU tier; keys and output stay in host memory; `--disable_threadpool` runs lookups on the calling thread; `--task_size_threshold` sets the keys per thread pool task; runs without a CUDA device |
 * For the full list of flags use: `./bin/single_layer_bench --help`
 
 ```bash
@@ -71,6 +72,10 @@ Supported layer types are:
 ./build_release/bin/single_layer_bench --layer hierarchical --host_table linear_file --file_dir /mnt/nvme
 # no GPU cache: nvhm cache (10% of the table) in front of the table file
 ./build_release/bin/single_layer_bench --layer hierarchical --host_table nvhm --remote_table linear_file -lf 0 -hlf 0.1 --file_dir /mnt/nvme
+# host layer: 8 GB table in host memory, 8 inference threads sharing a 16-worker thread pool
+./build_release/bin/single_layer_bench --layer host -nr 16777216 -b 1 --hotness 4096 -t 8 --threadpool_workers 16
+# host layer with keys / output in malloc'd memory, as most host callers pass them (default without a GPU)
+./build_release/bin/single_layer_bench --layer host -nr 16777216 -b 1 --hotness 4096 --host_buffers pageable
 ```
 
 Output:

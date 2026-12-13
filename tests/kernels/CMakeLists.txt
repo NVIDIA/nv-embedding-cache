@@ -26,6 +26,8 @@ add_executable(kernel_unit_tests
     scatter_tests.cu
     update_accumulate_tests.cu
     gpu_insert_tests.cu
+    rebase_offsets_tests.cu
+    check_offsets_tests.cu
     cpu_kernel_unit_tests.cpp
     cpu_pooling_unit_tests.cpp
     ../embedding_layer/emb_layer_utils.cpp)

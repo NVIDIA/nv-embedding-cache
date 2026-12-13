@@ -16,6 +16,10 @@
  */
 
 #include "kernel_test_common.cuh"
+#include <array>
+#include <string>
+#include <type_traits>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // find_and_dequant tests (cuda_ops/find_and_dequant.cuh).
@@ -384,3 +388,220 @@ typedef ::testing::Types<
 INSTANTIATE_TYPED_TEST_SUITE_P(FindAndDequant,
                                FindAndDequantRefTest,
                                DequantTypes);
+
+namespace {
+
+// The group-wise 4-bit types differ in the group size and in the scale's precision, which is
+// also the precision the kernel decodes in. The tests are typed on both.
+template <typename ScaleType, uint32_t GROUP>
+struct Int4Group {
+  using Scale = ScaleType;
+  static constexpr uint32_t group = GROUP;
+  static constexpr bool fp16 = std::is_same_v<ScaleType, __half>;
+  static constexpr DataType_t dtype =
+      GROUP == 32 ? (fp16 ? DataType_t::QInt4Group32F16 : DataType_t::QInt4Group32F32)
+                  : (fp16 ? DataType_t::QInt4Group16F16 : DataType_t::QInt4Group16F32);
+  static constexpr DataType_t decoded_dtype = fp16 ? DataType_t::Float16 : DataType_t::Float32;
+  static constexpr size_t group_bytes = GROUP / 2 + sizeof(ScaleType);
+  static constexpr uint32_t golden_dim = 2 * GROUP;
+
+  static ScaleType to_scale(float value) {
+    if constexpr (fp16) {
+      return __float2half(value);
+    } else {
+      return value;
+    }
+  }
+  static float to_float(ScaleType value) {
+    if constexpr (fp16) {
+      return __half2float(value);
+    } else {
+      return value;
+    }
+  }
+
+  // A golden row of two groups with the scales 0.142822265625 and 2.
+  static std::vector<uint8_t> golden_row() {
+    std::vector<uint8_t> row(GROUP);
+    std::fill_n(row.begin(), GROUP / 2, 0xe0);
+    std::fill_n(row.begin() + GROUP / 2, GROUP / 2, 0x98);
+    const std::vector<uint8_t> scales = fp16
+        ? std::vector<uint8_t>{0x92, 0x30, 0x00, 0x40}
+        : std::vector<uint8_t>{0x00, 0x40, 0x12, 0x3e, 0x00, 0x00, 0x00, 0x40};
+    row.insert(row.end(), scales.begin(), scales.end());
+    return row;
+  }
+
+  // The first group decodes to alternating -7 and +7 times its scale, which rounds to 1 in fp16
+  // and is exact in fp32. The second decodes to 2, 4.
+  static float golden_value(uint32_t column) {
+    const float first = fp16 ? 1.0f : 0.999755859375f;
+    if (column < GROUP) return (column % 2 == 0) ? -first : first;
+    return (column % 2 == 0) ? 2.0f : 4.0f;
+  }
+};
+
+template <typename Type>
+class FindAndDequantInt4 : public ::testing::Test {};
+
+struct Int4TypeNames {
+  template <typename Type>
+  static std::string GetName(int) {
+    return "Group" + std::to_string(Type::group) + (Type::fp16 ? "F16" : "F32");
+  }
+};
+
+using Int4Types = ::testing::Types<Int4Group<__half, 32>, Int4Group<float, 32>,
+                                   Int4Group<__half, 16>, Int4Group<float, 16>>;
+TYPED_TEST_SUITE(FindAndDequantInt4, Int4Types, Int4TypeNames);
+
+TYPED_TEST(FindAndDequantInt4, PositionalRowsWithPaddedFloatOutput) {
+  using Type = TypeParam;
+  const auto golden = Type::golden_row();
+  constexpr uint32_t dimension = Type::golden_dim;
+  constexpr size_t output_stride = dimension + 4;  // Four padding floats per output row.
+  TestBuffer<uint8_t> table(2 * golden.size());
+  std::fill_n(table.ph, table.size_, 0);
+  std::copy(golden.begin(), golden.end(), table.ph + golden.size());
+  table.HtoD(nullptr);
+  TestBuffer<float> output(2 * output_stride * sizeof(float));
+  std::fill_n(output.ph, 2 * output_stride, 99.0f);
+  output.HtoD(nullptr);
+
+  nve::ECNoCache<int32_t>::CacheData cache{};
+  cache.row_size_in_bytes = static_cast<uint32_t>(golden.size());
+  ASSERT_EQ(cudaSuccess, (nve::call_find_and_dequant<int32_t>(nullptr, 2,
+      reinterpret_cast<int8_t*>(output.pd), reinterpret_cast<const int8_t*>(table.pd),
+      Type::dtype, DataType_t::Float32, dimension, cache, nullptr,
+      output_stride * sizeof(float), false)));
+  output.DtoH(nullptr);
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+  for (uint32_t col = 0; col < dimension; ++col) {
+    EXPECT_EQ(output.ph[col], 0.0f);
+    EXPECT_EQ(output.ph[output_stride + col], Type::golden_value(col));
+  }
+  for (size_t col = dimension; col < output_stride; ++col) {
+    EXPECT_EQ(output.ph[col], 99.0f);
+    EXPECT_EQ(output.ph[output_stride + col], 99.0f);
+  }
+}
+
+// 640 values per row need several unrolled loads per lane, and 200 keys span two blocks. The
+// scales have 20 significant bits, more than fp16 holds.
+TYPED_TEST(FindAndDequantInt4, WideRowsMatchCpuReference) {
+  using Type = TypeParam;
+  using Scale = typename Type::Scale;
+  constexpr uint32_t dimension = 640;
+  constexpr size_t num_rows = 256;
+  constexpr size_t num_keys = 200;
+  constexpr size_t code_bytes = dimension / 2;
+  constexpr size_t row_bytes = dimension / Type::group * Type::group_bytes;
+  TestBuffer<uint8_t> table(num_rows * row_bytes);
+  std::mt19937 gen(4321);
+  std::uniform_int_distribution<int> code(0, 14);
+  std::uniform_int_distribution<int> scale(1, 1 << 20);
+  for (size_t row = 0; row < num_rows; ++row) {
+    uint8_t* data = table.ph + row * row_bytes;
+    for (size_t i = 0; i < code_bytes; ++i) {
+      data[i] = static_cast<uint8_t>(code(gen) | (code(gen) << 4));
+    }
+    for (uint32_t group = 0; group < dimension / Type::group; ++group) {
+      const Scale value = Type::to_scale(float(scale(gen)) / 4096.0f);
+      memcpy(data + code_bytes + group * sizeof(Scale), static_cast<const void*>(&value),
+             sizeof(Scale));
+    }
+  }
+  table.HtoD(nullptr);
+  TestBuffer<int32_t> keys(num_keys * sizeof(int32_t));
+  for (size_t i = 0; i < num_keys; ++i) {
+    keys.ph[i] = static_cast<int32_t>((i * 37 + 5) % num_rows);
+  }
+  keys.HtoD(nullptr);
+  TestBuffer<Scale> output(num_keys * dimension * sizeof(Scale));
+
+  nve::ECNoCache<int32_t>::CacheData cache{};
+  cache.row_size_in_bytes = static_cast<uint32_t>(row_bytes);
+  ASSERT_EQ(cudaSuccess, (nve::call_find_and_dequant<int32_t>(keys.pd, num_keys,
+      reinterpret_cast<int8_t*>(output.pd), reinterpret_cast<const int8_t*>(table.pd),
+      Type::dtype, Type::decoded_dtype, dimension, cache, nullptr,
+      dimension * sizeof(Scale), true)));
+  output.DtoH(nullptr);
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+  size_t mismatches = 0;
+  for (size_t i = 0; i < num_keys; ++i) {
+    const uint8_t* data = table.ph + static_cast<size_t>(keys.ph[i]) * row_bytes;
+    for (uint32_t col = 0; col < dimension; ++col) {
+      const int nibble = (col & 1) ? data[col / 2] >> 4 : data[col / 2] & 0x0f;
+      Scale value;
+      memcpy(static_cast<void*>(&value), data + code_bytes + col / Type::group * sizeof(Scale),
+             sizeof(Scale));
+      const float expected =
+          Type::to_float(Type::to_scale(float(nibble - 7) * Type::to_float(value)));
+      mismatches += Type::to_float(output.ph[i * dimension + col]) != expected;
+    }
+  }
+  EXPECT_EQ(mismatches, 0u);
+}
+
+TYPED_TEST(FindAndDequantInt4, IndexedCacheHitsAndFallbackRowsWithHalfOutput) {
+  using Type = TypeParam;
+  using Cache = nve::EmbedCacheSA<int32_t, int32_t>;
+  constexpr std::array<int32_t, 5> indices{1, 0, 1, 1, 0};
+  constexpr uint32_t dimension = Type::golden_dim;
+  const auto golden = Type::golden_row();
+  // Only key 1 is cached. Its backing row is all zero, so output proves which copy was used.
+  TestBuffer<int8_t> table(2 * golden.size());
+  std::fill_n(table.ph, table.size_, 0);
+  table.HtoD(nullptr);
+  TestBuffer<uint8_t> cached(Cache::NUM_WAYS * golden.size());
+  std::copy(golden.begin(), golden.end(), cached.ph);
+  cached.HtoD(nullptr);
+  TestBuffer<int32_t> tags(Cache::NUM_WAYS * sizeof(int32_t));
+  std::fill_n(tags.ph, Cache::NUM_WAYS, -1);
+  tags.ph[0] = 1;
+  tags.HtoD(nullptr);
+  TestBuffer<int32_t> keys(indices.size() * sizeof(int32_t));
+  std::copy(indices.begin(), indices.end(), keys.ph);
+  keys.HtoD(nullptr);
+  TestBuffer<int64_t> misses(sizeof(int64_t));
+  misses.ph[0] = 0;
+  misses.HtoD(nullptr);
+  Cache::CacheData cache{};
+  cache.cache_ptr = reinterpret_cast<int8_t*>(cached.pd);
+  cache.tags_ptr = reinterpret_cast<const int8_t*>(tags.pd);
+  cache.row_size_in_bytes = golden.size();
+  cache.num_sets = 1;
+  cache.count_misses = true;
+  cache.misses = misses.pd;
+
+  TestBuffer<__half> output(indices.size() * dimension * sizeof(__half));
+  ASSERT_EQ(cudaSuccess, (nve::call_find_and_dequant<int32_t>(keys.pd, indices.size(),
+      reinterpret_cast<int8_t*>(output.pd), table.pd, Type::dtype,
+      DataType_t::Float16, dimension, cache, nullptr, dimension * sizeof(__half), true)));
+  output.DtoH(nullptr);
+  misses.DtoH(nullptr);
+  ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(nullptr));
+  EXPECT_EQ(misses.ph[0], 2);
+  for (size_t row = 0; row < indices.size(); ++row) {
+    for (uint32_t col = 0; col < dimension; ++col) {
+      // The fp32 types' +-0.99976 becomes +-1 once cast to the fp16 output.
+      const float expected =
+          indices[row] == 1 ? __half2float(__float2half(Type::golden_value(col))) : 0.0f;
+      EXPECT_EQ(__half2float(output.ph[dimension * row + col]), expected);
+    }
+  }
+}
+
+// Lookup only: bag pooling is rejected before a kernel is dispatched.
+TYPED_TEST(FindAndDequantInt4, PoolingIsRejected) {
+  using Type = TypeParam;
+  EXPECT_NO_THROW(nve::validate_find_and_pool_data_types(
+      PoolingType_t::Concatenate, Type::dtype, Type::decoded_dtype,
+      DataType_t::Unknown, DataType_t::Unknown));
+  EXPECT_THROW(nve::validate_find_and_pool_data_types(
+                   PoolingType_t::Sum, Type::dtype, Type::decoded_dtype,
+                   DataType_t::Float32, DataType_t::Float32),
+               nve::Exception);
+}
+
+}  // namespace

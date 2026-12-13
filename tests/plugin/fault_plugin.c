@@ -27,7 +27,12 @@
  *                 {"value_dtype": N}      raw dtype ID the table reports.
  *                 {"report_key_size": N}  key size the table reports.
  *                 {"omit_key_ops": 1}     leaves the mandatory size/get_keys ops NULL.
+ *                 {"find_delay_ms": N}    find sleeps N ms first (overlap/latency tests).
+ *                 {"scratch_bytes": N}    find requests N bytes of host scratch and returns its status.
  */
+
+/* nanosleep under -std=c11 */
+#define _POSIX_C_SOURCE 199309L
 
 #include <plugin/nve_external_plugin.h>
 
@@ -35,6 +40,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 NVE_DEFINE_EXTERNAL_PLUGIN("NVE Fault Injection Test Plugin", "NVIDIA Corporation")
 
@@ -72,6 +78,8 @@ typedef struct {
   nve_data_type_t value_dtype;
   int64_t key_size;
   int64_t row_size;
+  int64_t find_delay_ms;
+  int64_t scratch_bytes;
 } fault_table_t;
 
 static void fault_destroy(void* self) { free(self); }
@@ -148,11 +156,27 @@ static nve_status_t fault_find(void* self, nve_ext_context_t ctx, int64_t n, con
   (void)values;
   (void)value_sizes;
   fault_table_t* t = (fault_table_t*)self;
+  if (t->find_delay_ms > 0) {
+    const struct timespec delay = {.tv_sec = (time_t)(t->find_delay_ms / 1000),
+                                   .tv_nsec = (long)(t->find_delay_ms % 1000) * 1000000L};
+    nanosleep(&delay, NULL);
+  }
   if (t->operation_status != NVE_SUCCESS) return fault_injected(t);
+
+  const nve_ext_nve_services_t* services = nve_plugin_nve_services();
+  if (t->scratch_bytes > 0 && services != NULL &&
+      NVE_ABI_HAS_FIELD(services, nve_ext_nve_services_t, get_scratch) &&
+      NVE_ABI_HAS_FIELD(services, nve_ext_nve_services_t, last_error)) {
+    void* scratch = NULL;
+    const nve_status_t status = services->get_scratch(ctx, "fault_scratch",
+                                                      (size_t)t->scratch_bytes, 1, &scratch);
+    if (status != NVE_SUCCESS) {
+      return set_error(status, services->last_error(ctx));
+    }
+  }
 
   find_job_t job = {.hit_mask = hit_mask, .n = n, .task_status = t->task_status};
   const int64_t num_tasks = (n + 63) / 64;
-  const nve_ext_nve_services_t* services = nve_plugin_nve_services();
   if (num_tasks > 0 && services != NULL &&
       NVE_ABI_HAS_FIELD(services, nve_ext_nve_services_t, execute_n_wg) &&
       NVE_ABI_HAS_FIELD(services, nve_ext_nve_services_t, last_error)) {
@@ -287,6 +311,8 @@ static nve_status_t fault_produce(void* self, int64_t table_id, const char* cfg,
   t->value_dtype = (nve_data_type_t)json_get_int(cfg, "value_dtype", NVE_DTYPE_FLOAT32);
   t->key_size = json_get_int(cfg, "report_key_size", 8);
   t->row_size = json_get_int(cfg, "report_row_size", 32);
+  t->find_delay_ms = json_get_int(cfg, "find_delay_ms", 0);
+  t->scratch_bytes = json_get_int(cfg, "scratch_bytes", 0);
 
   out->self = t;
   out->ops = &kOps;

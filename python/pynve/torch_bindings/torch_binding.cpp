@@ -26,6 +26,8 @@
 #include <torch/csrc/stable/library.h>
 #include <optional>
 
+#include "nve_collection_ops.hpp"
+
 // Suppress deprecation warnings for to<T>/from<T> — newer torch (25.06+)
 // moved them to torch::stable::detail:: but the old API still works.
 #pragma GCC diagnostic push
@@ -89,6 +91,11 @@ STABLE_TORCH_LIBRARY(nve_ops, m) {
     m.def("embedding_lookup(Tensor marker, Tensor keys, int embedding_size, int dtype) -> Tensor");
     m.def("embedding_lookup_with_pooling(Tensor marker, Tensor keys, Tensor offsets, "
           "Tensor? weights, int pooling_type, int embedding_size, int dtype) -> Tensor");
+    // Collections: flat feature-major inputs, one op for all tables (see nve_collection.hpp).
+    m.def("collection_lookup_pooled(Tensor marker, Tensor values, Tensor offsets, "
+          "Tensor? weights, int[] pooling_types, int total_dim, int dtype) -> Tensor");
+    m.def("collection_lookup(Tensor marker, Tensor values, Tensor offsets, "
+          "int[] embedding_dims, int dtype) -> Tensor[]");
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +110,8 @@ STABLE_TORCH_LIBRARY_IMPL(nve_ops, CPU, m) {
     m.impl("embedding_lookup", embedding_lookup_cpu_boxed);
     m.impl("embedding_lookup_with_pooling",
            embedding_lookup_with_pooling_cpu_boxed);
+    m.impl("collection_lookup_pooled", TORCH_BOX(&nve::collection_lookup_pooled_cpu));
+    m.impl("collection_lookup", TORCH_BOX(&nve::collection_lookup_cpu));
 }
 
 #pragma GCC diagnostic pop

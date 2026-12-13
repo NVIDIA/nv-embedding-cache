@@ -22,6 +22,7 @@
 #include <buffer_wrapper.hpp>
 #include <cstdint>
 #include <cstring>
+#include <cuda_runtime_api.h>
 #include <json_support.hpp>
 #include <memory>
 #include <nve_c_api.h>
@@ -219,6 +220,34 @@ TEST(plugin_loader, external_data_ops_roundtrip) {
               nullptr, nullptr);
   EXPECT_EQ(mask[0] & 1u, 0u);
   table->clear(ctx);
+}
+
+// Zero-key ops on a fresh context are no-ops even when the caller's buffers live on the device,
+// where the host table would otherwise stage 0-byte copies of them.
+TEST(plugin_loader, external_zero_keys_with_device_buffers) {
+  int num_devices = 0;
+  if (cudaGetDeviceCount(&num_devices) != cudaSuccess || num_devices == 0) {
+    cudaGetLastError();  // clear the error so later tests don't see it
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  auto table = make_external_table();
+  auto ctx = table->create_execution_context(0, 0, nullptr, nullptr);
+
+  void* d_buf = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_buf, kRowBytes), cudaSuccess);
+  std::unique_ptr<void, decltype(&cudaFree)> d_owner(d_buf, &cudaFree);
+  auto d_const = [&](const char* name) { return wrap_const(ctx, name, d_buf, 0); };
+
+  EXPECT_NO_THROW(table->insert(ctx, 0, d_const("keys"), kRowBytes, kRowBytes, d_const("vals")));
+  EXPECT_NO_THROW(table->update(ctx, 0, d_const("keys"), kRowBytes, kRowBytes, d_const("vals")));
+  EXPECT_NO_THROW(table->update_accumulate(ctx, 0, d_const("keys"), kRowBytes, kRowBytes,
+                                           d_const("vals"), DataType_t::Float32));
+  EXPECT_NO_THROW(table->erase(ctx, 0, d_const("keys")));
+  EXPECT_NO_THROW(table->find(ctx, 0, d_const("keys"), nullptr, kRowBytes,
+                              std::make_shared<BufferWrapper<void>>(ctx, "out", d_buf, 0),
+                              nullptr));
+  EXPECT_EQ(table->size(ctx), 0);
+  EXPECT_THROW(table->erase(ctx, -1, d_const("keys")), nve::Exception);
 }
 
 // Failure statuses round-trip through the adapter as ExternalPluginError with
@@ -439,6 +468,23 @@ TEST(plugin_loader, external_unknown_dtype_rejected_at_adoption) {
     FAIL() << "expected ExternalPluginError";
   } catch (const ExternalPluginError& e) {
     EXPECT_EQ(e.status(), NVE_ERROR_RUNTIME);
+  }
+}
+
+// A failed NVE-service allocation reaches the plugin (and through it the caller) as out of memory,
+// the category the public C API reports for the same failure.
+TEST(plugin_loader, service_allocation_failure_is_out_of_memory) {
+  Plugin plugin(NVE_FAULT_PLUGIN_PATH);
+  auto factory = plugin.create_table_factory(nlohmann::json::object());
+  auto table = factory->produce(/*id=*/1, {{"scratch_bytes", int64_t(1) << 62}});
+  auto ctx = table->create_execution_context(0, 0, nullptr, nullptr);
+  std::vector<int64_t> keys(4, 5);
+  auto keys_buf = wrap_const(ctx, "keys", keys.data(), keys.size() * sizeof(int64_t));
+  try {
+    table->find(ctx, static_cast<int64_t>(keys.size()), keys_buf, nullptr, 0, nullptr, nullptr);
+    FAIL() << "expected ExternalPluginError";
+  } catch (const ExternalPluginError& e) {
+    EXPECT_EQ(e.status(), NVE_ERROR_OUT_OF_MEMORY) << e.what();
   }
 }
 

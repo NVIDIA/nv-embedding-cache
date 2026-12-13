@@ -36,6 +36,7 @@
 #include <array>
 #include <stdexcept>
 
+#include "nve_collection_ops.hpp"
 #include "nve_registry.hpp"
 #include "nve_torch_ops_checks.hpp"
 
@@ -144,3 +145,25 @@ extern "C" AtenTensorHandle nve_embedding_lookup_with_pooling_cuda(
 
 // Meta (shape-inference) impls intentionally omitted — see note in
 // torch_binding.cpp. Python-side torch.library.register_fake handles it.
+
+namespace nve {
+
+ts::Tensor collection_lookup_pooled_cuda(ts::Tensor marker, ts::Tensor values, ts::Tensor offsets,
+                                         std::optional<ts::Tensor> weights,
+                                         std::vector<int64_t> pooling_types, int64_t total_dim,
+                                         int64_t /*dtype*/) {
+    void* stream = get_cuda_stream(values.get_device_index());
+    return collection_lookup_pooled_impl(marker, values, offsets, weights, pooling_types,
+                                         total_dim, reinterpret_cast<std::uint64_t>(stream));
+}
+
+std::vector<ts::Tensor> collection_lookup_cuda(ts::Tensor marker, ts::Tensor values,
+                                               ts::Tensor offsets,
+                                               std::vector<int64_t> embedding_dims,
+                                               int64_t /*dtype*/) {
+    void* stream = get_cuda_stream(values.get_device_index());
+    return collection_lookup_impl(marker, values, offsets, embedding_dims,
+                                  reinterpret_cast<std::uint64_t>(stream));
+}
+
+}  // namespace nve

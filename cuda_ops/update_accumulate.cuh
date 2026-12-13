@@ -48,8 +48,8 @@ __global__ void UpdateTableKernel
       return;
     }
 
-    const DataType* embed_src = reinterpret_cast<const DataType*>(src + id * embed_src_stride_in_bytes);
-    DataType* embed_dst = reinterpret_cast<DataType*>(embedding_table + key * embed_dst_stride_in_bytes);
+    const DataType* embed_src = reinterpret_cast<const DataType*>(src + static_cast<uint64_t>(id) * embed_src_stride_in_bytes);
+    DataType* embed_dst = reinterpret_cast<DataType*>(embedding_table + static_cast<uint64_t>(key) * embed_dst_stride_in_bytes);
 
     auto num_elements = embed_width_in_bytes / sizeof(DataType);
 
@@ -82,8 +82,8 @@ __global__ void UpdateAccumulateTableKernel(
       return;
     }
 
-    const DataType* embed_src = src + id * embed_src_stride;
-    DataType* embed_dst = embedding_table + key * embed_dst_stride;
+    const DataType* embed_src = src + static_cast<uint64_t>(id) * embed_src_stride;
+    DataType* embed_dst = embedding_table + static_cast<uint64_t>(key) * embed_dst_stride;
 
     for (int el = threadIdx.x; el < embed_width; el += SubwarpWidth) {
       atomicAdd(embed_dst + el, embed_src[el]);
@@ -160,23 +160,25 @@ void UpdateTable(const void* src,
                  const uint64_t num_rows,
                  const cudaStream_t stream)
 {
-    if ((embed_width_in_bytes % 16) == 0) {
-      using Vec4 = typename VecWidthHelper<float>::Vec4;
-      CallUpdatKernelVecType<KeyType, Vec4>(reinterpret_cast<const int8_t*>(src), indices, reinterpret_cast<int8_t*>(embedding_table),
-                                            embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
-    } else if ((embed_width_in_bytes % 8) == 0) {
-      using Vec2 = typename VecWidthHelper<float>::Vec2;
-      CallUpdatKernelVecType<KeyType, Vec2>(reinterpret_cast<const int8_t*>(src), indices, reinterpret_cast<int8_t*>(embedding_table),
-                                            embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
-    } else if ((embed_width_in_bytes % 4) == 0) {
-      using Vec1 = typename VecWidthHelper<float>::Vec1;
-      CallUpdatKernelVecType<KeyType, Vec1>(reinterpret_cast<const int8_t*>(src), indices, reinterpret_cast<int8_t*>(embedding_table),
-                                            embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
-    } else if ((embed_width_in_bytes % 2) == 0) {
-      using Vec1 = typename VecWidthHelper<__half>::Vec1;
-      CallUpdatKernelVecType<KeyType, Vec1>(reinterpret_cast<const int8_t*>(src), indices, reinterpret_cast<int8_t*>(embedding_table),
-                                            embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
-    } 
+    const auto* src_bytes = reinterpret_cast<const int8_t*>(src);
+    auto* table_bytes = reinterpret_cast<int8_t*>(embedding_table);
+    switch (row_copy_alignment(embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes)) {
+    case 16:
+      CallUpdatKernelVecType<KeyType, typename VecWidthHelper<float>::Vec4>(src_bytes, indices, table_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
+      break;
+    case 8:
+      CallUpdatKernelVecType<KeyType, typename VecWidthHelper<float>::Vec2>(src_bytes, indices, table_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
+      break;
+    case 4:
+      CallUpdatKernelVecType<KeyType, float>(src_bytes, indices, table_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
+      break;
+    case 2:
+      CallUpdatKernelVecType<KeyType, __half>(src_bytes, indices, table_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
+      break;
+    default:
+      CallUpdatKernelVecType<KeyType, int8_t>(src_bytes, indices, table_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, num_indices, num_rows, stream);
+      break;
+    }
 }
 
 template<uint32_t SubwarpWidth, typename KeyType, typename DataType>

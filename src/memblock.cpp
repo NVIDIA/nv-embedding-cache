@@ -121,25 +121,31 @@ ManagedMemBlock::ManagedMemBlock(size_t row_size, size_t num_embeddings, nve::Da
   : ManagedMemBlock(memblock_size_in_bytes(row_size, num_embeddings, dtype), gpu_ids) {}
 
 ManagedMemBlock::ManagedMemBlock(size_t size_to_alloc, const std::vector<int>& gpu_ids)
-  : MemBlock(MemBlockType::MANAGED), size_(size_to_alloc) {
+  : MemBlock(MemBlockType::MANAGED), size_(size_to_alloc), gpu_ids_(gpu_ids) {
   NVE_CHECK_(cudaMallocManaged(&ptr_, size_to_alloc));
+  // The destructor doesn't run if the constructor throws: free the allocation before rethrowing.
+  try {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-  cudaMemLocation loc;
-  loc.id = 0;
-  loc.type = cudaMemLocationTypeHost;
-  NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetPreferredLocation, loc));
-  for (int gpu_id : gpu_ids) {
-    loc.type = cudaMemLocationTypeDevice;
-    loc.id = gpu_id;
-    NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetAccessedBy, loc));
-  }
+    cudaMemLocation loc;
+    loc.id = 0;
+    loc.type = cudaMemLocationTypeHost;
+    NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetPreferredLocation, loc));
+    for (int gpu_id : gpu_ids) {
+      loc.type = cudaMemLocationTypeDevice;
+      loc.id = gpu_id;
+      NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetAccessedBy, loc));
+    }
 #else
-  NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId));
-  for (int gpu_id : gpu_ids) {
-    NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetAccessedBy, gpu_id));
-  }
+    NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId));
+    for (int gpu_id : gpu_ids) {
+      NVE_CHECK_(cudaMemAdvise(ptr_, size_to_alloc, cudaMemAdviseSetAccessedBy, gpu_id));
+    }
 #endif
-  NVE_CHECK_(cudaDeviceSynchronize());
+    NVE_CHECK_(cudaDeviceSynchronize());
+  } catch (...) {
+    cudaFree(ptr_);
+    throw;
+  }
 }
 
 void* ManagedMemBlock::get_ptr() const {

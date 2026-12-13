@@ -17,6 +17,7 @@
 
 import os
 import gc
+import socket
 import subprocess
 import argparse
 import torch
@@ -58,6 +59,8 @@ def parse_command_line():
     parser.add_argument("--num_table_rows", "-nr", default=1024*1024 ,help="Number of rows in the embedding table", type=int)
     parser.add_argument("--embedding_dim", "-ed", default=128 ,help="Embedding dimension", type=int)
     parser.add_argument("-v", "--verbose", help="increase output verbosity", action="store_true")
+    parser.add_argument("--fake_hosts", default=0, type=int,
+                        help="Only check TorchDistEnv.single_host() with ranks spread over N fake hostnames")
     args = parser.parse_args()
     return args
 
@@ -79,12 +82,36 @@ def test_dist_gloo():
         '--backend=gloo']
     subprocess.check_call(cmd)
 
+@pytest.mark.parametrize("fake_hosts", [1, 2])
+def test_dist_single_host_detection(fake_hosts):
+    cmd = [
+        'torchrun',
+        '--nproc_per_node=2',
+        os.path.abspath(__file__),
+        '--backend=gloo',
+        f'--fake_hosts={fake_hosts}']
+    subprocess.check_call(cmd)
+
+def check_single_host(fake_hosts):
+    # Simulate a multi-node job on one machine: rank r reports hostname "host{r % fake_hosts}".
+    rank = dist.get_rank()
+    socket.gethostname = lambda: f"host{rank % fake_hosts}"
+    env = TorchDistEnv()
+    expected = fake_hosts == 1
+    assert env.single_host() == expected, f"rank {rank}: single_host()={env.single_host()}, expected {expected}"
+    env = None
+    gc.collect()
+
 def main():
     args = parse_command_line()
     if (args.verbose):
         print(args)
 
     dist.init_process_group(backend=args.backend)
+    if args.fake_hosts > 0:
+        check_single_host(args.fake_hosts)
+        dist.destroy_process_group()
+        return
     env = RetainingTorchDistEnv()
     match args.data_type:
         case "float32":

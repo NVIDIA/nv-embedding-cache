@@ -35,15 +35,21 @@
 
 namespace nve_test {
 
-// Thread pool wrapper that records the task count of every submit/submit_n call, so tests can
-// check how CPU work was split (e.g. the task_size_threshold bound).
+// Thread pool wrapper that records the task count of every submit/submit_n/execute_n call, so
+// tests can check how CPU work was split (e.g. the task_size_threshold bound). execute_n records
+// the tasks asked for, not the helper tasks it queues to run them.
 class TaskCountingThreadPool final : public nve::ThreadPool {
  public:
+  using nve::ThreadPool::execute_n;
+
   explicit TaskCountingThreadPool(int64_t num_workers)
       : nve::ThreadPool(nve::ThreadPoolConfig{}), inner_(make_inner(num_workers)) {}
 
   int64_t num_workers() const noexcept override { return inner_->num_workers(); }
   int64_t num_workgroups() const noexcept override { return inner_->num_workgroups(); }
+  int64_t workgroup_num_workers(int64_t workgroup) const noexcept override {
+    return inner_->workgroup_num_workers(workgroup);
+  }
 
   result_type submit(task_type task, int64_t workgroup) override {
     record(1);
@@ -54,6 +60,12 @@ class TaskCountingThreadPool final : public nve::ThreadPool {
                    result_type* results, int64_t workgroup) override {
     record(num_tasks);
     return inner_->submit_n(task_idx, num_tasks, task, results, workgroup);
+  }
+
+  int64_t execute_n(int64_t task_idx, int64_t num_tasks, const indexed_task_type& task,
+                    int64_t workgroup) override {
+    if (num_tasks > 0) record(num_tasks);
+    return inner_->execute_n(task_idx, num_tasks, task, workgroup);
   }
 
   // Task counts of all submissions so far, in call order.

@@ -30,9 +30,14 @@
 #include <host_table.hpp>
 #include <plugin/plugin_loader.hpp>
 #include <linear_host_table.hpp>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <numeric>
 #include <stdexcept>
@@ -1605,14 +1610,15 @@ TEST(HierachicalPooling, HostOnly_QInt8F32_RawConcatenate) { RunHierPooling<int6
 // the GPU dequant kernels cannot do -- the host CPU path has no such restriction.
 TEST(HierachicalPooling, HostOnly_QInt8F32_outF16_Sum) { RunHierPooling<int64_t>(false, TestTableType::NVHashMap, TableType::Host, 64, DataType_t::QInt8RowwiseF32,  DataType_t::Float16, PoolingType_t::Sum,        SparseType_t::Fixed, 8, false); }
 
-// Host tier whose insert always fails; everything else forwards to an empty MockHostTable, so every
-// lookup misses and a heuristic that always says "insert" launches a failing async auto-insert.
+// Host tier whose insert only calls `on_insert` (stores nothing); everything else forwards to an
+// empty MockHostTable, so every lookup misses and a heuristic that always says "insert" launches an
+// async auto-insert on every lookup.
 template <typename IndexT>
-class FailingInsertTable final : public HostTable<HostTableConfig> {
+class HookedInsertTable final : public HostTable<HostTableConfig> {
  public:
   using base_type = HostTable<HostTableConfig>;
-  explicit FailingInsertTable(const HostTableConfig& cfg)
-      : base_type(0, cfg), inner_(cfg, true /*functional_ref*/) {}
+  HookedInsertTable(const HostTableConfig& cfg, std::function<void()> on_insert)
+      : base_type(0, cfg), inner_(cfg, true /*functional_ref*/), on_insert_(std::move(on_insert)) {}
 
   int64_t size(context_ptr_t& ctx) const override { return inner_.size(ctx); }
   int64_t get_keys(context_ptr_t& ctx, int64_t capacity, void* keys) const override {
@@ -1629,7 +1635,7 @@ class FailingInsertTable final : public HostTable<HostTableConfig> {
   }
   void insert(context_ptr_t&, int64_t, buffer_ptr<const void>, int64_t, int64_t,
               buffer_ptr<const void>) override {
-    throw std::runtime_error("FailingInsertTable: insert fails on purpose");
+    on_insert_();
   }
   void update(context_ptr_t& ctx, int64_t n, buffer_ptr<const void> keys, int64_t update_stride,
               int64_t update_size, buffer_ptr<const void> updates) override {
@@ -1648,6 +1654,7 @@ class FailingInsertTable final : public HostTable<HostTableConfig> {
 
  private:
   MockHostTable<IndexT> inner_;
+  std::function<void()> on_insert_;
 };
 
 // A failed async auto-insert is reported by an explicit wait(), but must neither surface as an error
@@ -1659,7 +1666,8 @@ TEST(HierachicalAutoInsert, FailedInsertDoesNotEscapeLookupOrTeardown) {
   HostTableConfig tcfg;
   tcfg.value_dtype = DataType_t::Float32;
   tcfg.max_value_size = row_size;
-  auto table = std::make_shared<FailingInsertTable<int64_t>>(tcfg);
+  auto table = std::make_shared<HookedInsertTable<int64_t>>(
+      tcfg, [] { throw std::runtime_error("HookedInsertTable: insert fails on purpose"); });
   // The last table is never auto-inserted into, so the failing table needs a tier behind it.
   auto last = std::make_shared<MockHostTable<int64_t>>(tcfg, true /*functional_ref*/);
 
@@ -1697,6 +1705,78 @@ TEST(HierachicalAutoInsert, FailedInsertDoesNotEscapeLookupOrTeardown) {
   ASSERT_NO_THROW(drain_insert());
   EXPECT_NO_THROW(ctx.reset());
   layer.reset();
+}
+
+// An explicit insert must wait for an in-flight auto-insert into the same table: both run
+// table->insert on the same table context and scratch buffers. The auto-insert is held inside
+// table->insert until the test has seen whether the explicit insert (on another thread) gets in.
+TEST(HierachicalAutoInsert, ExplicitInsertWaitsForAutoInsert) {
+  cudaGetLastError();  // Clear potential errors left by previous tests.
+  constexpr int64_t row_size = 64;
+  constexpr int64_t num_keys = 16;
+  HostTableConfig tcfg;
+  tcfg.value_dtype = DataType_t::Float32;
+  tcfg.max_value_size = row_size;
+  std::mutex m;
+  std::condition_variable cv;
+  int entered = 0;  // inserts that reached the table
+  int active = 0;   // inserts currently inside the table
+  bool overlapped = false;
+  bool released = false;
+  auto table = std::make_shared<HookedInsertTable<int64_t>>(tcfg, [&] {
+    std::unique_lock l(m);
+    const int id = ++entered;
+    overlapped = overlapped || (active++ > 0);
+    cv.notify_all();
+    if (id == 1) {
+      cv.wait(l, [&] { return released; });  // hold the auto-insert until the test releases it
+    }
+    --active;
+  });
+  const auto release = [&] {
+    std::lock_guard l(m);
+    released = true;
+    cv.notify_all();
+  };
+  auto last = std::make_shared<MockHostTable<int64_t>>(tcfg, true /*functional_ref*/);
+
+  HierarchicalEmbeddingLayer<int64_t>::Config cfg;
+  cfg.insert_heuristic = std::make_shared<TestInsertHeuristic>(std::vector<bool>{true});
+  cfg.min_insert_freq_host = 0;
+  cfg.min_insert_size_host = 1;  // the lookup launches an insert right away
+  auto layer = std::make_shared<HierarchicalEmbeddingLayer<int64_t>>(cfg, std::vector<table_ptr_t>{table, last});
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+  // Destroyed before ctx/layer: never leave the auto-insert blocked on an early return.
+  struct ReleaseOnExit {
+    std::function<void()> fn;
+    ~ReleaseOnExit() { fn(); }
+  } release_guard{release};
+
+  std::vector<int64_t> keys(num_keys);
+  std::iota(keys.begin(), keys.end(), 0);
+  std::vector<uint8_t> out(static_cast<size_t>(num_keys * row_size));
+  layer->lookup(ctx, num_keys, keys.data(), out.data(), row_size, nullptr /*hitmask*/,
+                nullptr /*pool_params*/, nullptr /*hitrates*/);
+  {
+    std::unique_lock l(m);
+    ASSERT_TRUE(cv.wait_for(l, std::chrono::seconds(10), [&] { return entered == 1; }))
+        << "auto-insert was not launched";
+  }
+
+  auto explicit_insert = std::async(std::launch::async, [&] {
+    layer->insert(ctx, num_keys, keys.data(), row_size, row_size, out.data(), 0 /*table_id*/);
+  });
+  {
+    // Unlocked, the explicit insert enters right away; locked, it must still be waiting.
+    std::unique_lock l(m);
+    cv.wait_for(l, std::chrono::seconds(1), [&] { return entered == 2; });
+    EXPECT_FALSE(overlapped) << "explicit insert ran concurrently with the auto-insert";
+  }
+  release();
+  explicit_insert.get();
+  EXPECT_EQ(entered, 2);
+  EXPECT_FALSE(overlapped);
+  ctx->wait();
 }
 
 // Records the hit rate every tier reports to the insert heuristic; never asks for an insert.
@@ -1776,6 +1856,21 @@ TEST(HierachicalValueType, MismatchedTierValueTypesRejected) {
   EXPECT_THROW(HierarchicalEmbeddingLayer<int64_t>(cfg, std::vector<table_ptr_t>{f32, untyped, f16}),
                std::exception);
   EXPECT_NO_THROW(HierarchicalEmbeddingLayer<int64_t>(cfg, std::vector<table_ptr_t>{untyped, f32}));
+}
+
+// Group-wise INT4 tables are served by the GPU and LinearUVM layers only.
+TEST(HierachicalValueType, GroupInt4Rejected) {
+  for (const DataType_t dtype : {DataType_t::QInt4Group32F16, DataType_t::QInt4Group32F32,
+                                 DataType_t::QInt4Group16F16, DataType_t::QInt4Group16F32}) {
+    HostTableConfig int4_cfg;
+    int4_cfg.value_dtype = dtype;
+    int4_cfg.max_value_size = row_size_in_bytes(dtype, 32);
+    auto int4 = std::make_shared<MockHostTable<int64_t>>(int4_cfg, true /*functional_ref*/);
+
+    HierarchicalEmbeddingLayer<int64_t>::Config cfg;
+    EXPECT_THROW(HierarchicalEmbeddingLayer<int64_t>(cfg, std::vector<table_ptr_t>{int4}),
+                 std::exception);
+  }
 }
 
 // Pooling over a layer whose last tier is untyped uses the typed tiers' value type.

@@ -33,14 +33,15 @@ __global__ void EmbedScatter( const int8_t* __restrict__ src,
                               const uint64_t* __restrict__ hit_mask,
                               const int32_t num_indices)
 {
-    const int embed = blockIdx.x * blockDim.y + threadIdx.y;
+    // Unsigned index avoids sign-extension in the 64-bit offset math below
+    const uint32_t embed = blockIdx.x * blockDim.y + threadIdx.y;
 
-    if (embed >= num_indices) {
+    if (embed >= static_cast<uint32_t>(num_indices)) {
       return;
     }
 
-    const int mask_entry = embed / 64;
-    const int mask_bit = embed % 64;
+    const uint32_t mask_entry = embed / 64;
+    const uint32_t mask_bit = embed % 64;
     uint64_t mask = 1;
     mask <<= mask_bit;
 
@@ -48,8 +49,8 @@ __global__ void EmbedScatter( const int8_t* __restrict__ src,
       return;
     }
 
-    const int8_t* embed_src = src + embed * embed_src_stride_in_bytes;
-    int8_t* embed_dst = dst + embed * embed_dst_stride_in_bytes;
+    const int8_t* embed_src = src + static_cast<uint64_t>(embed) * embed_src_stride_in_bytes;
+    int8_t* embed_dst = dst + static_cast<uint64_t>(embed) * embed_dst_stride_in_bytes;
 
     nve::memcpy_warp<SubwarpWidth, DataType>(embed_dst, embed_src, embed_width_in_bytes);
 }
@@ -119,19 +120,25 @@ inline void EmbeddingForwardScatter(const void* src,
                              const int32_t num_indices,
                              const cudaStream_t stream)
 {
-    if ((embed_width_in_bytes % 16) == 0) {
-      using Vec4 = typename VecWidthHelper<float>::Vec4;
-      CallScatterKernelVecType<Vec4>(reinterpret_cast<const int8_t*>(src), reinterpret_cast<int8_t*>(dst), embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
-    } else if ((embed_width_in_bytes % 8) == 0) {
-      using Vec2 = typename VecWidthHelper<float>::Vec2;
-      CallScatterKernelVecType<Vec2>(reinterpret_cast<const int8_t*>(src), reinterpret_cast<int8_t*>(dst), embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
-    } else if ((embed_width_in_bytes % 4) == 0) {
-      using Vec1 = typename VecWidthHelper<float>::Vec1;
-      CallScatterKernelVecType<Vec1>(reinterpret_cast<const int8_t*>(src), reinterpret_cast<int8_t*>(dst), embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
-    } else if ((embed_width_in_bytes % 2) == 0) {
-      using Vec1 = typename VecWidthHelper<__half>::Vec1;
-      CallScatterKernelVecType<Vec1>(reinterpret_cast<const int8_t*>(src), reinterpret_cast<int8_t*>(dst), embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
-    } 
+    const auto* src_bytes = reinterpret_cast<const int8_t*>(src);
+    auto* dst_bytes = reinterpret_cast<int8_t*>(dst);
+    switch (row_copy_alignment(embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes)) {
+    case 16:
+      CallScatterKernelVecType<typename VecWidthHelper<float>::Vec4>(src_bytes, dst_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
+      break;
+    case 8:
+      CallScatterKernelVecType<typename VecWidthHelper<float>::Vec2>(src_bytes, dst_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
+      break;
+    case 4:
+      CallScatterKernelVecType<float>(src_bytes, dst_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
+      break;
+    case 2:
+      CallScatterKernelVecType<__half>(src_bytes, dst_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
+      break;
+    default:
+      CallScatterKernelVecType<int8_t>(src_bytes, dst_bytes, embed_width_in_bytes, embed_src_stride_in_bytes, embed_dst_stride_in_bytes, hit_mask, num_indices, stream);
+      break;
+    }
 }
 
 }  // namespace nve

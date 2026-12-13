@@ -194,8 +194,7 @@ class SortAndInsertTest : public ::testing::Test {
         auto sorted_sets_ref = std::make_shared<TestBuffer<KeyType>>(num_sets * NUM_WAYS * sizeof(KeyType));
 
         std::vector<CounterType> counters_tmp(num_sets * NUM_WAYS);
-        // this test is called twice for each KeyType, with dofferent TagType
-        // incorporating TagType into the seed to make the tests different
+        // incorporating sizeof(TagType) into the seed to make the tests differ per key/tag width
         std::mt19937 genr(0X753812 + 11 * sizeof(TagType));
         std::uniform_real_distribution<float> dist_float(0.1f, 17.0f);
         for (uint32_t i=0 ; i < num_sets * NUM_WAYS; i++) {
@@ -246,7 +245,7 @@ class SortAndInsertTest : public ::testing::Test {
         int8_t* extra_mem_buf;
         AllocateExtraMem(num_sets, num_sets * NUM_WAYS, embedding_size, extra_mem_size, &extra_mem_buf);
 
-        CACHE_CUDA_ERR_CHK_AND_THROW(cudaMemsetAsync(counters->pd, 0, num_sets * sizeof(TagType) * NUM_WAYS, 0));
+        CACHE_CUDA_ERR_CHK_AND_THROW(cudaMemsetAsync(counters->pd, 0, num_sets * sizeof(CounterType) * NUM_WAYS, 0));
         
         // these tests do not change tags, just compute replacements
         // if tags are set to invalid they remain invalid and impact test results
@@ -356,7 +355,7 @@ class SortAndInsertTest : public ::testing::Test {
         for (uint32_t i = 0 ; i < num_keys; i++) {
             KeyType index = unique_keys->ph[i];
             uint32_t set = uint32_t(index % num_sets);
-            TagType tag = TagType(index / num_sets);
+            TagType tag = embed_cache_construct_tag<TagType>(index, num_sets);
             if (distrib(genr) && (num_hits[set] < NUM_WAYS)) {
                 // hit
                 uint32_t pos = num_hits[set]++;
@@ -369,6 +368,8 @@ class SortAndInsertTest : public ::testing::Test {
 
         // complete tags and counters for the test
         InitRandomTestCountersAndTags(num_sets, counters, tags, num_hits, genr);
+        // The HtoD copies are async from pinned memory: wait before mutating counters->ph below.
+        CHECK_CUDA_ERROR(cudaStreamSynchronize(0));
 
         // counters already copied to device, so we can compute in place.
         // The kernel only ages sets it actually touches (those with at least one
@@ -436,7 +437,7 @@ class SortAndInsertTest : public ::testing::Test {
 
                 if (set_keys[i][j].priority > set_counters[rep_loc]) {
                     uint32_t way = set_positions[rep_loc];
-                    replace_tags[way] = TagType(index / num_sets);
+                    replace_tags[way] = embed_cache_construct_tag<TagType>(index, num_sets);
                     replace_locations[way] = key_loc;
 
                     if (rep_loc == 0) break;
@@ -572,9 +573,7 @@ struct GpuInsertType {
 
 typedef ::testing::Types<
                          GpuInsertType<int32_t, int32_t>,
-                         GpuInsertType<int32_t, int16_t>,
-                         GpuInsertType<int64_t, int32_t>,
-                         GpuInsertType<int64_t, int16_t>>
+                         GpuInsertType<int64_t, int64_t>>
     GpuInsertTestTypes;
 
 TYPED_TEST_SUITE_P(SortAndInsertTest);

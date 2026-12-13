@@ -46,7 +46,8 @@ class ToyModel(nn.Module):
             if layer_type == nve_layers.LayerType.Hierarchical:
                 storage = nve_ps.NVEParameterServer(0, embedding_dim, torch.float32, None)
             elif layer_type == nve_layers.LayerType.LinearUVM:
-                storage = nve.LinearMemBlock(num_embeddings, embedding_dim, nve.DataType_t.Float32)
+                storage = nve.ManagedMemBlock(embedding_dim, num_embeddings, nve.DataType_t.Float32,
+                                              [torch.cuda.current_device()])
             else:
                 storage = None
             self.embed = nve_layers.NVEmbedding(num_embeddings, embedding_dim, torch.float32, storage=storage, layer_type=layer_type, gpu_cache_size=cache_size)

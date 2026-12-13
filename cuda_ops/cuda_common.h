@@ -60,6 +60,19 @@ private:
     bool swap_device_;
 };
 
+// Widest vector access (16, 8, 4, 2 or 1 bytes) dividing the row width and both strides, so copying
+// rows that start at multiples of the strides never makes a misaligned access.
+inline uint32_t row_copy_alignment(uint64_t width, uint64_t src_stride, uint64_t dst_stride)
+{
+    const uint64_t bits = width | src_stride | dst_stride;
+    for (uint32_t alignment = 16; alignment > 1; alignment /= 2) {
+        if (bits % alignment == 0) {
+            return alignment;
+        }
+    }
+    return 1;
+}
+
 // True iff a usable CUDA driver and at least one device are present in this process.
 // Code paths that may run without a GPU/driver (e.g. host-only inference) use this to gate CUDA calls.
 inline bool driver_available()

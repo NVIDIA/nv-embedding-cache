@@ -20,6 +20,7 @@
 #include "kernel_test_common.cuh"
 #include <cstring>
 #include <functional>
+#include <vector>
 
 namespace {
 
@@ -140,46 +141,83 @@ TEST(ScatterWidthBranch, Width48PrefersVec4Branch) {
 }
 
 // ---------------------------------------------------------------------------------
-// embed_width_in_bytes odd (not a multiple of 2): EmbeddingForwardScatter
-// currently falls through every branch with no `else` (scatter.cuh:122-134), so it
-// silently performs no scatter and raises no error. This test documents the current
-// behavior rather than asserting it is correct; if the no-op is fixed (e.g. to throw
-// on unsupported widths), this test's expectation should be updated accordingly.
+// Rows whose width and strides share no common vector size: an odd width falls back to byte copies.
+// Unaligned strides: rows start at multiples of the strides, so a 64-byte row with 68/72-byte
+// strides must not use 16-byte accesses (that faults with a misaligned address).
 // ---------------------------------------------------------------------------------
-TEST(ScatterOddWidth, SilentlyPerformsNoScatter) {
+static void RunScatterStrideTest(uint32_t width, uint32_t src_stride, uint32_t dst_stride) {
   cudaStream_t stream;
   CHECK_CUDA_ERROR(cudaStreamCreate(&stream));
 
   constexpr int32_t num_indices = 10;
-  constexpr uint32_t width = 5;  // odd: matches none of the %16/%8/%4/%2 branches
-
-  TestBuffer<int8_t> src(static_cast<size_t>(num_indices) * width);
-  TestBuffer<int8_t> dst(static_cast<size_t>(num_indices) * width);
+  TestBuffer<int8_t> src(static_cast<size_t>(num_indices) * src_stride);
+  TestBuffer<int8_t> dst(static_cast<size_t>(num_indices) * dst_stride);
   TestBuffer<uint64_t> hit_mask(sizeof(uint64_t));
-  std::memset(hit_mask.ph, 0, hit_mask.size_);  // all misses: a working scatter would copy all rows
-
-  for (int32_t i = 0; i < num_indices; i++) {
-    for (uint32_t b = 0; b < width; b++) {
-      src.ph[i * width + b] = static_cast<int8_t>((i * 17 + b) & 0x7f);
-      dst.ph[i * width + b] = kDstSentinel;
-    }
-  }
+  std::memset(hit_mask.ph, 0, hit_mask.size_);  // all misses: every row is scattered
+  for (size_t b = 0; b < src.size_; b++) src.ph[b] = static_cast<int8_t>((b * 17) & 0x7f);
+  std::memset(dst.ph, kDstSentinel, dst.size_);
   src.HtoD(stream);
   dst.HtoD(stream);
   hit_mask.HtoD(stream);
 
-  nve::EmbeddingForwardScatter(src.pd, dst.pd, width, width, width, hit_mask.pd, num_indices,
-                               stream);
+  nve::EmbeddingForwardScatter(src.pd, dst.pd, width, src_stride, dst_stride, hit_mask.pd,
+                               num_indices, stream);
 
   dst.DtoH(stream);
   CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
-
   for (int32_t i = 0; i < num_indices; i++) {
-    for (uint32_t b = 0; b < width; b++) {
-      EXPECT_EQ(dst.ph[i * width + b], kDstSentinel)
-          << "index " << i << " byte " << b
-          << ": odd-width scatter unexpectedly wrote data (no-op behavior changed)";
+    for (uint32_t b = 0; b < dst_stride; b++) {
+      const int8_t expected = b < width ? src.ph[i * src_stride + b] : kDstSentinel;
+      ASSERT_EQ(dst.ph[i * dst_stride + b], expected) << "index " << i << " byte " << b;
     }
   }
+  CHECK_CUDA_ERROR(cudaStreamDestroy(stream));
+}
+
+TEST(ScatterOddWidth, CopiesBytewise) { RunScatterStrideTest(5, 5, 5); }
+TEST(ScatterStride, UnalignedStridesCopyRows) { RunScatterStrideTest(64, 68, 72); }
+
+// ---------------------------------------------------------------------------------
+// Destination offsets past 4 GiB: with a 2 GiB destination stride, index 2 starts exactly at
+// byte 2^32, which a 32-bit offset would wrap onto index 0.
+// ---------------------------------------------------------------------------------
+TEST(ScatterLargeBuffer, DstOffsetBeyond4GiB) {
+  constexpr uint32_t width = 64;
+  constexpr int32_t num_indices = 3;
+  constexpr uint32_t dst_stride = 1u << 31;
+  const size_t dst_bytes = static_cast<size_t>(num_indices - 1) * dst_stride + width;
+
+  size_t free_mem = 0, total_mem = 0;
+  CHECK_CUDA_ERROR(cudaMemGetInfo(&free_mem, &total_mem));
+  if (free_mem < dst_bytes + (512ull << 20)) {
+    GTEST_SKIP() << "Needs ~4.5 GiB of free GPU memory";
+  }
+
+  cudaStream_t stream;
+  CHECK_CUDA_ERROR(cudaStreamCreate(&stream));
+  void* d_dst = nullptr;
+  CHECK_CUDA_ERROR(cudaMalloc(&d_dst, dst_bytes));
+  CHECK_CUDA_ERROR(cudaMemsetAsync(d_dst, kDstSentinel, dst_bytes, stream));
+
+  TestBuffer<int8_t> src(static_cast<size_t>(num_indices) * width);
+  TestBuffer<uint64_t> hit_mask(sizeof(uint64_t));
+  hit_mask.ph[0] = 0;  // all misses: every row is scattered
+  for (uint32_t i = 0; i < num_indices * width; i++) {
+    src.ph[i] = static_cast<int8_t>((i * 7 + 1) & 0x3f);
+  }
+  src.HtoD(stream);
+  hit_mask.HtoD(stream);
+
+  nve::EmbeddingForwardScatter(src.pd, d_dst, width, width, dst_stride, hit_mask.pd, num_indices,
+                               stream);
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+  std::vector<int8_t> row(width);
+  for (int32_t i = 0; i < num_indices; i++) {
+    const auto* dst_row = static_cast<const int8_t*>(d_dst) + static_cast<uint64_t>(i) * dst_stride;
+    CHECK_CUDA_ERROR(cudaMemcpy(row.data(), dst_row, width, cudaMemcpyDeviceToHost));
+    EXPECT_TRUE(std::equal(row.begin(), row.end(), src.ph + i * width)) << "index " << i;
+  }
+  CHECK_CUDA_ERROR(cudaFree(d_dst));
   CHECK_CUDA_ERROR(cudaStreamDestroy(stream));
 }

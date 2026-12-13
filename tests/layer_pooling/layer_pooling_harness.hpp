@@ -50,6 +50,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -694,6 +695,57 @@ class PoolingHarness {
     }
   }
 
+  // Run one float32 CSR Sum lookup of keys 1..6 with the given (possibly malformed) offsets.
+  // Returns whether the lookup threw an InvalidArgumentError whose message contains `error`;
+  // otherwise checks every bag against the clamp rule: bag b pools keys [s, e) with
+  // s = clamp(offsets[b], 0, 6) and e = clamp(offsets[b + 1], s, 6).
+  bool RunBoundsCheck(const std::vector<IndexT>& offsets, const std::string& error) {
+    ScopedDevice dev(kDeviceId);
+    EXPECT_EQ(c_.in_dtype, DataType_t::Float32);
+    EXPECT_EQ(c_.out_dtype, DataType_t::Float32);
+    const std::vector<IndexT> keys{1, 2, 3, 4, 5, 6};
+    const auto num_keys = static_cast<int64_t>(keys.size());
+    const int64_t output_bags = static_cast<int64_t>(offsets.size()) - 1;
+
+    EmbeddingLayerBase::PoolingParams pp;
+    pp.pooling_type = PoolingType_t::Sum;
+    pp.output_type = DataType_t::Float32;
+    pp.sparse_type = SparseType_t::CSR;
+    pp.csr_offsets = offsets.data();
+    pp.num_csr_offsets = static_cast<int64_t>(offsets.size());
+
+    std::vector<float> output(static_cast<size_t>(output_bags * c_.value_count), -1.f);
+    try {
+      layer_->lookup(ctx_, num_keys, keys.data(), output.data(), out_row_bytes_,
+                     nullptr /*hitmask*/, &pp, nullptr /*hitrates*/);
+      ctx_->wait();
+      if (gpu_available()) {
+        NVE_CHECK_(cudaDeviceSynchronize());
+      }
+    } catch (const InvalidArgumentError& e) {
+      EXPECT_FALSE(error.empty()) << "unexpected error: " << e.what();
+      EXPECT_NE(std::string(e.what()).find(error), std::string::npos) << e.what();
+      return true;
+    }
+    EXPECT_TRUE(error.empty()) << "expected an error containing '" << error << "'";
+
+    const auto* table = reinterpret_cast<const float*>(h_table_);
+    for (int64_t b = 0; b < output_bags; ++b) {
+      const int64_t start = std::clamp<int64_t>(offsets[static_cast<size_t>(b)], 0, num_keys);
+      const int64_t end =
+          std::clamp<int64_t>(offsets[static_cast<size_t>(b + 1)], start, num_keys);
+      for (int64_t v = 0; v < c_.value_count; ++v) {
+        float expected = 0.f;
+        for (int64_t k = start; k < end; ++k) {
+          expected += table[keys[static_cast<size_t>(k)] * c_.value_count + v];
+        }
+        EXPECT_NEAR(output[static_cast<size_t>(b * c_.value_count + v)], expected, 1e-4f)
+            << "case " << c_ << " bag " << b << " element " << v;
+      }
+    }
+    return false;
+  }
+
  private:
   static constexpr size_t kSeed = 31337;
   static constexpr int64_t kHostCacheRows = int64_t{1} << 10;
@@ -855,6 +907,14 @@ inline void RunEmptyBagCsrCase(const LayerPoolCase& c) {
     PoolingHarness<int32_t> h(c);
     h.RunEmptyBagCsr();
   }
+}
+
+// A fresh layer per call, so a Warning layer logs every case and no case sees another's state.
+inline void RunBoundsCheckCase(const LayerPoolCase& c, const std::vector<int64_t>& offsets,
+                               const std::string& error) {
+  ASSERT_TRUE(c.key_is_int64) << "RunBoundsCheckCase uses int64 keys";
+  PoolingHarness<int64_t> h(c);
+  h.RunBoundsCheck(offsets, error);
 }
 
 }  // namespace layer_pooling

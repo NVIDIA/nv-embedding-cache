@@ -35,7 +35,7 @@ Saved layout::
 
     save_dir/
     ├── model.pt2          # torch.export-ed or AOT-compiled graph
-    ├── metadata.json      # schema v2: {version, resources, layers}
+    ├── metadata.json      # schema v3: {version, resources, layers, collections}
     └── weights/<storage_ref>.nve  # one per MemBlock resource via nve.TensorFileFormat
                                    # (none for Hierarchical layers)
 """
@@ -48,10 +48,12 @@ from dataclasses import dataclass, field
 import torch
 import pynve.nve as _nve_mod
 from pynve.torch import HAS_TORCH_OPS
-from pynve.torch.nve_layers import NVEmbeddingBase, NVEmbedding, NVEmbeddingBag, LayerType
+from pynve.torch.nve_layers import (NVEmbeddingBase, NVEmbedding, NVEmbeddingBag, LayerType,
+                                    _resolve_device)
 import pynve.torch.nve_dtypes as nve_dtypes
 
-METADATA_SCHEMA_VERSION = 2
+# Version written by this runtime (loading older versions is also supported).
+METADATA_SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -97,8 +99,10 @@ def _gcd_memblock_type(layer_types: set[LayerType]) -> str:
     """Pick a concrete memblock type usable by every layer sharing a User block.
 
     A UserMemBlock wraps a raw, process-specific pointer that cannot be
-    serialized, so on reload we reconstruct it as the "greatest common
-    denominator" type accessible to all sharing layers. Only GPULayer,
+    serialized. _user_memblock_placement records it by where the pointer
+    lives; when that is unknown (pageable host memory, no CUDA driver) it falls
+    back to this "greatest common denominator" type accessible to all sharing
+    layers. Only GPULayer,
     LinearUVM and HostLayer can be backed by a MemBlock (Hierarchical cannot),
     so every reachable combination is enumerated explicitly:
 
@@ -137,30 +141,66 @@ def _gcd_memblock_type(layer_types: set[LayerType]) -> str:
         raise ValueError(f"Unexpected layer types combination: {layer_types}")
 
 
+def _user_memblock_placement(ptr: int, layer_types: set[LayerType],
+                             layer_devices: set[int]) -> dict:
+    """Pick the descriptor "type" and "device_ids" for a UserMemBlock.
+
+    Where the pointer lives decides, not the sharing layers (a layer on GPU1 can
+    read memory on GPU0). Pageable host memory, a failed query or no CUDA driver
+    fall back to _gcd_memblock_type over the sharing layers' intents.
+    """
+    MB = _nve_mod.MemBlockType
+    devices = sorted(d for d in layer_devices if d >= 0)
+    location, device = _nve_mod.pointer_location(ptr)
+    if location == "device":
+        mb_type, device_ids = MB.Linear.name, [device]
+    elif location == "host":
+        mb_type, device_ids = MB.Host.name, []
+    elif location == "managed":
+        mb_type, device_ids = MB.Managed.name, devices
+    else:
+        mb_type = _gcd_memblock_type(layer_types)
+        device_ids = [] if mb_type == MB.Host.name else devices
+    if mb_type == MB.Linear.name and LayerType.HostLayer in layer_types:
+        raise ValueError(
+            f"Cannot export a HostLayer whose storage is device memory (a UserMemBlock "
+            f"on GPU {device_ids}); HostLayer storage must be host-accessible.")
+    return {"type": mb_type, "device_ids": device_ids}
+
+
 def _memblock_resource_descriptor(module: NVEmbeddingBase) -> dict:
     """Build the resource descriptor for a memblock-backed layer.
 
     Geometry is taken from the layer (the memblock has no getters for it).
-    No device indices are recorded — topology is resolved at load time.
-    The recorded type is the memblock's actual type name; User blocks are
-    finalised later by _collect_resources via _gcd_memblock_type (raw pointers
-    are process-specific and cannot be serialised).
+    "device_ids" records where the block was allocated; loaders only use it to
+    tell host from device for Linear, and pick the GPU(s) at load time.
+    A host LinearMemBlock is recorded as Host: both allocate pinned host memory
+    the same way, and every loader since 26.05 rebuilds Host on the host.
+    User blocks are finalised later by _collect_resources via
+    _user_memblock_placement (raw pointers are process-specific and cannot be
+    serialised).
     """
     MB = _nve_mod.MemBlockType
-    # User is resolved later by _gcd_memblock_type; the rest must be directly
-    # reconstructable on load. Anything else (e.g. a distributed MPI block whose
-    # topology isn't captured) cannot be serialised — fail loudly here.
+    # User is resolved later; the rest must be directly reconstructable on load.
+    # Anything else (e.g. a distributed MPI block whose topology isn't captured)
+    # cannot be serialised — fail loudly here.
     if module.memblock_type not in (MB.User, MB.NVL, MB.Host, MB.Linear, MB.Managed):
         raise ValueError(
             f"Cannot serialize memblock of type {module.memblock_type.name!r}; "
             f"supported types are NVL, Host, Linear, Managed. Distributed types "
             f"(e.g. MPI) do not serialize their topology.")
-    return {
+    desc = {
         "type": module.memblock_type.name,
         "row_elements": module.embedding_size,
         "num_rows": module.num_embeddings,
         "dtype": _dtype_str(module.storage_data_type),
     }
+    if module.memblock_type != MB.User:
+        device_ids = list(module.storage.device_ids)
+        if module.memblock_type == MB.Linear and not device_ids:
+            desc["type"] = MB.Host.name
+        desc["device_ids"] = device_ids
+    return desc
 
 
 def _ps_export_config(name: str, storage) -> dict:
@@ -188,8 +228,10 @@ def _collect_resources(model: torch.nn.Module, *,
     obj_to_key: dict[int, str] = {}
     layer_storage_refs: dict[str, str] = {}
     # For User blocks (un-serialisable raw pointers) we defer the type decision
-    # to a gcd over the intents of every layer sharing the block.
+    # until every layer sharing the block is known.
     user_block_layer_types: dict[str, set[LayerType]] = {}
+    user_block_layer_devices: dict[str, set[int]] = {}
+    user_block_ptrs: dict[str, int] = {}
 
     for name, module in model.named_modules():
         if not isinstance(module, NVEmbeddingBase):
@@ -208,8 +250,10 @@ def _collect_resources(model: torch.nn.Module, *,
                 obj_to_key[obj_id] = key
             if module.memblock_type == _nve_mod.MemBlockType.User:
                 # Real blocks keep their user-given type; only User-converted
-                # blocks are resolved by layer intent.
+                # blocks are resolved from their pointer (or layer intent).
                 user_block_layer_types.setdefault(key, set()).add(module.layer_type)
+                user_block_layer_devices.setdefault(key, set()).add(module.device_index)
+                user_block_ptrs[key] = storage.get_handle()
         else:
             if obj_id not in obj_to_key:
                 key = f"ps-{obj_id}"
@@ -224,14 +268,15 @@ def _collect_resources(model: torch.nn.Module, *,
 
     # Resolve User blocks to a concrete type usable by all sharing layers.
     for key, layer_types in user_block_layer_types.items():
-        resources["memblocks"][key]["type"] = _gcd_memblock_type(layer_types)
+        resources["memblocks"][key].update(_user_memblock_placement(
+            user_block_ptrs[key], layer_types, user_block_layer_devices[key]))
 
     return resources, obj_to_key, layer_storage_refs
 
 
 def _export_metadata(model: torch.nn.Module, save_dir: str, *,
                      ps_data_paths: dict[str, tuple[str, str]] | None = None):
-    """Collect per-layer metadata and write metadata.json (schema v2)."""
+    """Collect per-layer metadata and write metadata.json"""
     resources, obj_to_key, layer_storage_refs = _collect_resources(
         model, ps_data_paths=ps_data_paths)
 
@@ -260,10 +305,65 @@ def _export_metadata(model: torch.nn.Module, save_dir: str, *,
         "version": METADATA_SCHEMA_VERSION,
         "resources": resources,
         "layers": layers,
+        "collections": _collection_metadata(model),
     }
     with open(os.path.join(save_dir, "metadata.json"), "w") as f:
         json.dump(doc, f, indent=2)
     return doc, obj_to_key
+
+
+def _check_no_aliased_modules(model: torch.nn.Module):
+    """Rejects NVE layers and collections registered under more than one module path.
+
+    named_modules() records a shared module under its first path only, while torch.export lifts
+    its marker buffer under every path and the graph may read any of them, so the loaders would
+    leave some of those markers unbound. Sharing storage between distinct layers is unaffected.
+    """
+    from pynve.torch.nve_layer_collections import _NVCollectionBase
+    paths: dict[int, list[str]] = {}
+    for name, module in model.named_modules(remove_duplicate=False):
+        if isinstance(module, (NVEmbeddingBase, _NVCollectionBase)):
+            paths.setdefault(builtins.id(module), []).append(name or "<root>")
+    aliased = [p for p in paths.values() if len(p) > 1]
+    if aliased:
+        listing = "; ".join(" = ".join(p) for p in aliased)
+        raise ValueError(
+            f"Cannot export a model that registers the same NVE layer or collection under "
+            f"several module paths: {listing}. Keep a single registered path; hold any extra "
+            "reference outside module registration (e.g. in a plain dict or list).")
+
+
+def _child_path(parent: str, child: str) -> str:
+    return f"{parent}.{child}" if parent else child
+
+
+def _collection_metadata(model: torch.nn.Module) -> list:
+    """Collection entries (schema v3): which exported layers each collection wires together.
+
+    The tables themselves are ordinary entries of "layers" (they are NVEmbedding(Bag) submodules);
+    a collection entry names them by module path, in table order, with their features.
+    """
+    from pynve.torch.nve_layer_collections import _NVCollectionBase, NVEmbeddingBagCollection
+    collections = []
+    for name, module in model.named_modules():
+        if not isinstance(module, _NVCollectionBase):
+            continue
+        entry = {
+            "id": module.id,
+            "module_path": name,
+            "is_bag": isinstance(module, NVEmbeddingBagCollection),
+            "tables": [{
+                "name": table,
+                "module_path": _child_path(_child_path(name, "embeddings"), table),
+                "feature_names": module._table_features[table],
+            } for table in module._table_names],
+        }
+        if entry["is_bag"]:
+            entry["is_weighted"] = module.is_weighted
+        if module.config:
+            entry["config"] = module.config
+        collections.append(entry)
+    return collections
 
 
 def _export_weights(model: torch.nn.Module, save_dir: str,
@@ -320,6 +420,7 @@ def save_nve(model: torch.nn.Module, save_dir: str, *,
             for Hierarchical and table-backed HostLayer layers. These paths are recorded in
             metadata.json so that :func:`load_nve_layers` can reload the PS data automatically.
     """
+    _check_no_aliased_modules(model)
     os.makedirs(save_dir, exist_ok=True)
     _, obj_to_key = _export_metadata(model, save_dir, ps_data_paths=ps_data_paths)
     _export_weights(model, save_dir, obj_to_key=obj_to_key)
@@ -431,6 +532,11 @@ def _build_memblock_from_descriptor(mb_cfg: dict, device_index: int,
     if "Host" == mb_type_str or device_type == "cpu":
         return _nve_mod.HostMemBlock(row_elements, num_rows, nve_dtype)
     if "Linear" == mb_type_str:
+        # Only whether device_ids is empty matters: the GPU is chosen at load time,
+        # never from the saved ids. Missing (26.07-26.11 exports) keeps the old
+        # "Linear -> GPU" rebuild.
+        if mb_cfg.get("device_ids") == []:
+            return _nve_mod.LinearMemBlock(row_elements, num_rows, nve_dtype, -1)
         gpu_ids = _nve_mod.resolve_memblock_devices(
             _nve_mod.MemBlockType.Linear, device_index, [])
         if len(gpu_ids) == 0:
@@ -479,17 +585,11 @@ def load_nve_layers(save_dir: str, *, overrides: LayerConfigOverrides | None = N
             :func:`pynve.nve.resolve_memblock_devices` as the explicit gpu_ids
             for any NVL memblock resource (overrides the default span).
 
-    Returns a list of layers (caller keeps alive).
+    Returns a list of layers followed by the model's collections, if any (caller keeps alive).
     Requires torch custom op bindings (NVE_DISABLE_TORCH_BINDINGS=OFF (default)).
     """
     _require_torch_ops("load_nve_layers")
-    if device is None:
-        if torch.cuda.is_available():
-            device = torch.device("cuda", torch.cuda.current_device())
-        else:
-            device = torch.device("cpu")
-    elif device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = _resolve_device(device, default="cuda" if torch.cuda.is_available() else "cpu")
     device_index = device.index if device.type == "cuda" else -1
 
     with open(os.path.join(save_dir, "metadata.json")) as f:
@@ -713,7 +813,37 @@ def _load_nve_layers_v2(doc: dict, save_dir: str,
         layer._export_module_path = module_path
         layers.append(layer)
 
-    return layers
+    return layers + _load_collections(doc.get("collections", []), layers, device)
+
+
+def _load_collections(entries: list, layers: list, device) -> list:
+    """Rebuilds the collections of a v3 export over the already-loaded table layers (v2 files
+    have no collections)."""
+    from pynve.torch.nve_layer_collections import NVEmbeddingBagCollection, NVEmbeddingCollection
+    by_path = {layer._export_module_path: layer for layer in layers}
+    collections = []
+    for entry in entries:
+        tables = []
+        for table in entry["tables"]:
+            layer = by_path.get(table["module_path"])
+            if layer is None:
+                raise ValueError(
+                    f"collection '{entry['module_path']}': table layer '{table['module_path']}' "
+                    "is not in the exported layers — stale or hand-edited metadata?")
+            # The graph calls the collection op, not the table's own op, so the table's marker
+            # may be absent from an AOTI package.
+            layer._collection_member = True
+            tables.append((table["name"], layer, table["feature_names"]))
+        if entry["is_bag"]:
+            collection = NVEmbeddingBagCollection._from_layers(
+                tables, device=device, id=entry["id"], config=entry.get("config"),
+                is_weighted=entry.get("is_weighted", False))
+        else:
+            collection = NVEmbeddingCollection._from_layers(tables, device=device, id=entry["id"],
+                                                           config=entry.get("config"))
+        collection._export_module_path = entry["module_path"]
+        collections.append(collection)
+    return collections
 
 
 def _make_layer(num_emb, emb_size, data_type, layer_type,
@@ -776,7 +906,13 @@ def load(save_dir: str, *, overrides: LayerConfigOverrides | None = None,
     # builds a fresh GraphModule per call, so we build it once and return it.
     for layer in layers:
         mp = layer._export_module_path
-        sub = module.get_submodule(mp) if mp else module
+        try:
+            sub = module.get_submodule(mp) if mp else module
+        except AttributeError:
+            # A collection's table that the graph never calls directly.
+            if getattr(layer, "_collection_member", False):
+                continue
+            raise
         sub.marker_tensor = layer.marker_tensor
 
     return module, layers
@@ -808,14 +944,9 @@ def load_aot(save_dir: str, *, overrides: LayerConfigOverrides | None = None,
     """
     _require_torch_ops("load_aot")
     from torch._C._aoti import AOTIModelPackageLoader
-    # Resolve the device the same way load_nve_layers does: default to the
-    # current CUDA device, and fill in the index only for an index-less CUDA
-    # device. A CPU device is honored as-is (HostLayer), never silently forced
-    # to CUDA. AOTIModelPackageLoader takes a c10::DeviceIndex, so pass -1 for CPU.
-    if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    elif device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    # Default to the current CUDA device. A CPU device is honored as-is (HostLayer), never
+    # silently forced to CUDA. AOTIModelPackageLoader takes a c10::DeviceIndex, so pass -1 for CPU.
+    device = _resolve_device(device)
     device_index = device.index if device.type == "cuda" else -1
 
     layers = load_nve_layers(save_dir,
@@ -834,6 +965,9 @@ def _apply_markers(loader, layers):
     fqns = set(loader.get_constant_fqns())
     for layer in layers:
         fqn = _marker_fqn(layer._export_module_path)
+        if fqn not in fqns and getattr(layer, "_collection_member", False):
+            # The graph calls the collection's op, not this table's, so AOTI may drop its marker.
+            continue
         if fqn not in fqns:
             raise RuntimeError(
                 f"load_aot: marker constant '{fqn}' is not an updatable constant "

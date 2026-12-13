@@ -473,8 +473,15 @@ def test_embedding_bag_host_layer_offsets_validation():
         layer(keys, torch.tensor([0, 2], dtype=torch.int64))
     with pytest.raises(RuntimeError, match="start at 0"):
         layer(keys, torch.tensor([1, 2, 4], dtype=torch.int64))
-    with pytest.raises(RuntimeError, match="non-decreasing"):
-        layer(keys, torch.tensor([0, 3, 2, 4], dtype=torch.int64))
+    # A malformed bag in between is the layer's bounds_check_mode's: 'none' pools it clamped (a
+    # decreasing bag is empty), 'fatal' raises.
+    out = layer(keys, torch.tensor([0, 3, 2, 4], dtype=torch.int64))
+    torch.testing.assert_close(out, torch.stack([weight[[0, 1, 2]].sum(0), torch.zeros(embed_size),
+                                                 weight[[2, 5]].sum(0)]))
+    checked = _make_layer(num_embeddings, embed_size, weight, storage_kind="memblock",
+                          bag_mode="sum", config={"bounds_check_mode": "fatal"})
+    with pytest.raises(RuntimeError, match="malformed offsets: bag 1"):
+        checked(keys, torch.tensor([0, 3, 2, 4], dtype=torch.int64))
 
 
 def test_torch_ops_input_validation():

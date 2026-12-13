@@ -29,6 +29,8 @@
 #include <plugin/external_plugin_table.hpp>
 #include <thread_pool_base.hpp>
 
+#include "nve_c_api_internal.hpp"
+
 /* Host-side definition of the opaque per-operation context. The plugin only
  * ever holds the pointer, so members may be added without an ABI change. */
 struct nve_ext_context_s {
@@ -62,24 +64,8 @@ nve_status_t svc_guard(nve_ext_context_t c, Fn&& fn) noexcept {
   try {
     g_nve_service_error[0] = '\0';
     return fn();
-  } catch (const ExternalPluginError& e) {
-    set_nve_service_error(e.what());
-    return e.status();
-  } catch (const std::bad_alloc&) {
-    set_nve_service_error("out of memory");
-    return NVE_ERROR_OUT_OF_MEMORY;
-  } catch (const nve::InvalidArgumentError& e) {
-    set_nve_service_error(e.what());
-    return NVE_ERROR_INVALID_ARGUMENT;
-  } catch (const nve::RuntimeError<cudaError_t>& e) {
-    set_nve_service_error(e.what());
-    return NVE_ERROR_CUDA;
-  } catch (const std::exception& e) {
-    set_nve_service_error(e.what());
-    return NVE_ERROR_RUNTIME;
   } catch (...) {
-    set_nve_service_error("unknown NVE-service error");
-    return NVE_ERROR_RUNTIME;
+    return nve_status_from_exception(g_nve_service_error, sizeof(g_nve_service_error));
   }
 }
 
@@ -413,7 +399,9 @@ void ExternalPluginTable::find(context_ptr_t& ctx, int64_t n, buffer_ptr<const v
                                buffer_ptr<int64_t> value_sizes) const {
   ScopedDevice scope(caps_.device_id);
   auto lookup_stream = ctx->get_lookup_stream();
-  NVE_CHECK_ARG_(n <= 0 || keys != nullptr, "keys must not be null");
+  NVE_CHECK_ARG_(n >= 0, "n must not be negative");
+  if (n == 0) return;  // no-op; don't stage 0-byte buffers
+  NVE_CHECK_ARG_(keys != nullptr, "keys must not be null");
   const void* k = keys ? keys->access_buffer(caps_.mem_type, true, lookup_stream) : nullptr;
   uint64_t* h = hit_mask ? hit_mask->access_buffer(caps_.mem_type, true, lookup_stream) : nullptr;
   void* v = values ? values->access_buffer(caps_.mem_type, false, lookup_stream) : nullptr;
@@ -428,7 +416,9 @@ void ExternalPluginTable::insert(context_ptr_t& ctx, int64_t n, buffer_ptr<const
                                  buffer_ptr<const void> values) {
   ScopedDevice scope(caps_.device_id);
   auto modify_stream = ctx->get_modify_stream();
-  NVE_CHECK_ARG_(n <= 0 || keys != nullptr, "keys must not be null");
+  NVE_CHECK_ARG_(n >= 0, "n must not be negative");
+  if (n == 0) return;  // no-op; don't stage 0-byte buffers
+  NVE_CHECK_ARG_(keys != nullptr, "keys must not be null");
   const void* k = keys ? keys->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   const void* v = values ? values->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   nve_ext_context_s cctx{&ctx, caps_.device_id};
@@ -442,7 +432,9 @@ void ExternalPluginTable::update(context_ptr_t& ctx, int64_t n, buffer_ptr<const
                                  buffer_ptr<const void> values) {
   ScopedDevice scope(caps_.device_id);
   auto modify_stream = ctx->get_modify_stream();
-  NVE_CHECK_ARG_(n <= 0 || keys != nullptr, "keys must not be null");
+  NVE_CHECK_ARG_(n >= 0, "n must not be negative");
+  if (n == 0) return;  // no-op; don't stage 0-byte buffers
+  NVE_CHECK_ARG_(keys != nullptr, "keys must not be null");
   const void* k = keys ? keys->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   const void* v = values ? values->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   nve_ext_context_s cctx{&ctx, caps_.device_id};
@@ -457,7 +449,9 @@ void ExternalPluginTable::update_accumulate(context_ptr_t& ctx, int64_t n,
                                             DataType_t update_dtype) {
   ScopedDevice scope(caps_.device_id);
   auto modify_stream = ctx->get_modify_stream();
-  NVE_CHECK_ARG_(n <= 0 || keys != nullptr, "keys must not be null");
+  NVE_CHECK_ARG_(n >= 0, "n must not be negative");
+  if (n == 0) return;  // no-op; don't stage 0-byte buffers
+  NVE_CHECK_ARG_(keys != nullptr, "keys must not be null");
   const void* k = keys ? keys->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   const void* u = updates ? updates->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   nve_ext_context_s cctx{&ctx, caps_.device_id};
@@ -471,7 +465,9 @@ void ExternalPluginTable::update_accumulate(context_ptr_t& ctx, int64_t n,
 void ExternalPluginTable::erase(context_ptr_t& ctx, int64_t n, buffer_ptr<const void> keys) {
   ScopedDevice scope(caps_.device_id);
   auto modify_stream = ctx->get_modify_stream();
-  NVE_CHECK_ARG_(n <= 0 || keys != nullptr, "keys must not be null");
+  NVE_CHECK_ARG_(n >= 0, "n must not be negative");
+  if (n == 0) return;  // no-op; don't stage 0-byte buffers
+  NVE_CHECK_ARG_(keys != nullptr, "keys must not be null");
   const void* k = keys ? keys->access_buffer(caps_.mem_type, true, modify_stream) : nullptr;
   nve_ext_context_s cctx{&ctx, caps_.device_id};
   check_table_status(tbl_, tbl_.ops->erase(tbl_.self, &cctx, n, k),

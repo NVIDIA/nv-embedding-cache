@@ -27,21 +27,47 @@ from typing import Optional
 import builtins
 import warnings
 
+def _resolve_device(device, default: str = "cuda") -> torch.device:
+    """Returns `device` (or `default` when None) as a torch.device, with an index-less CUDA device
+    resolved to the current CUDA device."""
+    device = torch.device(device) if device is not None else torch.device(default)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device
+
+def _check_index_tensor(t: torch.Tensor, name: str):
+    """Keys / offsets reach the int64-keyed binding as raw pointers: int64 and contiguous."""
+    if t.dtype != torch.int64:
+        raise TypeError(f"{name} must be an int64 tensor, got {t.dtype}")
+    if not t.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+
+def _check_weights_tensor(per_sample_weights: torch.Tensor):
+    """Pooling weights reach the binding as a raw pointer: float32/float16 and contiguous."""
+    if per_sample_weights.dtype not in (torch.float32, torch.float16):
+        raise TypeError(f"per_sample_weights must be a float32 or float16 tensor, "
+                        f"got {per_sample_weights.dtype}")
+    if not per_sample_weights.is_contiguous():
+        raise ValueError("per_sample_weights must be contiguous")
+
+def _copy_weight_init(memblock, weight_init, storage_dtype):
+    """Copy weight_init (if given) into a user-provided memblock."""
+    if weight_init is None:
+        return
+    src = weight_init.detach().to(device="cpu", dtype=storage_dtype).contiguous()
+    # view as uint8: numpy has no bfloat16, and copy_from is a byte copy
+    memblock.copy_from(src.view(torch.uint8).numpy())
+
+
 def _check_forward_inputs(keys, offsets=None, per_sample_weights=None):
     """Validate dtypes/contiguity before the raw data_ptr() handoff to the binding.
 
     The binding is int64-keyed and receives untyped pointers, so a wrong dtype
     or a non-contiguous view would be silently misread as garbage.
     """
-    if keys.dtype != torch.int64:
-        raise TypeError(f"keys must be an int64 tensor, got {keys.dtype}")
-    if not keys.is_contiguous():
-        raise ValueError("keys must be contiguous")
+    _check_index_tensor(keys, "keys")
     if offsets is not None:
-        if offsets.dtype != torch.int64:
-            raise TypeError(f"offsets must be an int64 tensor, got {offsets.dtype}")
-        if not offsets.is_contiguous():
-            raise ValueError("offsets must be contiguous")
+        _check_index_tensor(offsets, "offsets")
         # num_bags + 1 entries (include_last_offset=True convention). The values
         # (start at 0, non-decreasing, trailing sentinel == len(keys)) are checked
         # at lookup time in C++ — reading them here would break export tracing.
@@ -49,14 +75,13 @@ def _check_forward_inputs(keys, offsets=None, per_sample_weights=None):
             raise ValueError("offsets must have at least two entries (num_bags + 1, "
                              "include_last_offset=True convention)")
     if per_sample_weights is not None:
-        if per_sample_weights.dtype not in (torch.float32, torch.float16):
-            raise TypeError(f"per_sample_weights must be a float32 or float16 tensor, "
-                            f"got {per_sample_weights.dtype}")
-        if not per_sample_weights.is_contiguous():
-            raise ValueError("per_sample_weights must be contiguous")
+        _check_weights_tensor(per_sample_weights)
         if per_sample_weights.numel() != keys.numel():
             raise ValueError(f"per_sample_weights must have one element per key: "
                              f"got {per_sample_weights.numel()} weights for {keys.numel()} keys")
+
+# bounds_check_mode values of NVEmbeddingBag (cf. FBGEMM's BoundsCheckMode).
+BOUNDS_CHECK_MODES = ("none", "warning", "fatal")
 
 def config_to_nve_config(config: dict):
     embed_config = nve.EmbedLayerConfig()
@@ -84,6 +109,12 @@ def config_to_nve_config(config: dict):
         embed_config.default_embedding = list(value)
     if "disable_threadpool" in config:
         embed_config.disable_threadpool = bool(config["disable_threadpool"])
+    if "bounds_check_mode" in config:
+        mode = config["bounds_check_mode"]
+        if mode not in BOUNDS_CHECK_MODES:
+            raise ValueError(f"config['bounds_check_mode'] must be one of {BOUNDS_CHECK_MODES}, "
+                             f"got {mode!r}")
+        embed_config.bounds_check_mode = mode
     return embed_config
 
 class LayerType(Enum):
@@ -101,7 +132,28 @@ class LayerType(Enum):
     Hierarchical = 3
     HostLayer = 4
 
-class NVEmbeddingBase(torch.nn.Module):
+class _BindingModule(torch.nn.Module):
+    """Module whose C++ binding holds the addresses of some of its tensors (_bound_tensors)."""
+
+    # Buffer/parameter names: the marker's data_ptr() is the registry key.
+    _bound_tensors = ("marker_tensor",)
+
+    def _apply(self, fn, recurse=True):
+        # A parent's to()/cuda()/cpu() reaches this module through _apply, which would replace these
+        # tensors and leave the binding with stale pointers: keep them where they are.
+        kept = []
+        for slots in (self._buffers, self._parameters):
+            for name in self._bound_tensors:
+                if slots.get(name) is not None:
+                    kept.append((slots, name, slots[name]))
+                    slots[name] = None  # Module._apply skips None entries
+        try:
+            return super()._apply(fn, recurse)
+        finally:
+            for slots, name, tensor in kept:
+                slots[name] = tensor
+
+class NVEmbeddingBase(_BindingModule):
     """Base class for NVEmbedding layers.
 
     This class serves as the foundation for embedding layers that support different caching strategies.
@@ -118,8 +170,9 @@ class NVEmbeddingBase(torch.nn.Module):
         num_embeddings (int): Size of the embedding dictionary
         embedding_size (int): Size of each embedding vector
         data_type (torch.dtype | nve.DataType_t): Storage type of the embedding table: torch.float32,
-            torch.float16, or a rowwise-quantized nve.DataType_t (QInt8RowwiseF32/F16,
-            QUint8RowwiseF32/F16). Quantized layers are inference-only, return float32/float16
+            torch.float16, or a quantized nve.DataType_t (QInt8RowwiseF32/F16,
+            QUint8RowwiseF32/F16, QInt4Group32F16/F32, QInt4Group16F16/F32).
+            Quantized layers are inference-only, return float32/float16
             (per the type's F32/F16 suffix) from forward(), and take raw stored rows
             (uint8 [rows, row_bytes]) for weight_init, update, insert and default_embedding.
             After construction, ``data_type`` is the torch dtype forward() returns and
@@ -130,8 +183,8 @@ class NVEmbeddingBase(torch.nn.Module):
         storage (Optional[nve.MemBlock | nve.Table | nve_ps.NVEParameterServer]):
             Backing storage for the layer.
             - GPULayer / LinearUVM / HostLayer: a ``nve.MemBlock`` (optional; one
-              is allocated if omitted — HostLayer auto-allocates a pinned host
-              tensor, GPULayer a CUDA tensor, LinearUVM a ManagedMemBlock).
+              is allocated if omitted — HostLayer a HostMemBlock, GPULayer a
+              device LinearMemBlock, LinearUVM a ManagedMemBlock).
             - HostLayer: alternatively a host ``nve.Table`` or ``nve_ps.NVEParameterServer``
               (e.g. ps_type=nve.NVHashMap) for non-linear keys. Keys missing from the table
               return default_embedding. A bounded parameter server (its own num_embeddings > 0,
@@ -143,6 +196,9 @@ class NVEmbeddingBase(torch.nn.Module):
         device (torch.device, optional): Device to use for the embedding layer. Defaults to 'cuda', note gpu cache currently unable to move between devices
         id (int, optional): Identifier for the embedding layer. Defaults to None, if None the layer will be assigned a Id automatically. Ids must be unique inside a nested model, in order for serialization to work.
     """
+    # The weight may be the table's storage (a memblock over its data_ptr()); to() keeps it too.
+    _bound_tensors = ("marker_tensor", "weight")
+
     def __init__(self,
                  num_embeddings: int,
                  embedding_size: int,
@@ -161,13 +217,16 @@ class NVEmbeddingBase(torch.nn.Module):
         # storage_data_type is the source of truth; data_type is the dtype forward() returns.
         self.storage_data_type = nve_dtypes.resolve_data_type(data_type)
         self.data_type = nve_dtypes.output_torch_type(self.storage_data_type)
-        self.is_quantized = nve.is_quant_rowwise(self.storage_data_type)
+        self.is_quantized = nve.is_quantized(self.storage_data_type)
         self.row_bytes = nve.row_size_in_bytes(self.storage_data_type, embedding_size)
         if self.is_quantized:
             if optimize_for_training:
                 raise ValueError(
-                    f"Rowwise-quantized layers ({self.storage_data_type.name}) are inference-only. "
+                    f"Quantized layers ({self.storage_data_type.name}) are inference-only. "
                     "Pass optimize_for_training=False.")
+            if (nve.is_quant_int4_group(self.storage_data_type)
+                    and layer_type not in (LayerType.GPULayer, LayerType.LinearUVM)):
+                raise ValueError("Group-wise INT4 lookup requires GPULayer or LinearUVM")
 
         default_embedding = config.get("default_embedding") if config is not None else None
         if isinstance(default_embedding, torch.Tensor):
@@ -228,7 +287,8 @@ class NVEmbeddingBase(torch.nn.Module):
             # -1 is the binding-level sentinel for "no GPU".
             self.device_index = -1
         elif self.device.type == 'cuda':
-            self.device_index = self.device.index if self.device.index is not None else torch.cuda.current_device()
+            # self.device keeps the caller's spelling; only the index is resolved.
+            self.device_index = _resolve_device(self.device).index
         else:
             raise ValueError(f"NV Embedding only supports cuda or cpu devices, got {self.device.type}")
         self.id = id if id is not None else builtins.id(self)
@@ -237,25 +297,38 @@ class NVEmbeddingBase(torch.nn.Module):
         if layer_type == LayerType.GPULayer:
             if storage is not None and not isinstance(storage, nve.MemBlock):
                 raise ValueError("GPULayer requires storage to be a MemBlock or None")
-            if (weight_init != None):
-                tensor_storage = weight_init.detach().clone().to(self.device)
-            else:
-                tensor_storage = torch.empty(storage_shape, dtype=storage_dtype, device=self.device)
-            memblock = storage if storage is not None else nve.UserMemBlock(tensor_storage.data_ptr(), tensor_storage.nbytes)
+            memblock = storage if storage is not None else nve.LinearMemBlock(
+                embedding_size, num_embeddings, self.storage_data_type, self.device_index)
             self.memblock_type = memblock.get_type()
             self.storage = memblock
             self.emb_layer = nve.GPUEmbedding(embedding_size, num_embeddings, self.storage_data_type, memblock, self.device_index, self.config)
+            if storage is None:
+                # weight aliases the owned block (and keeps it alive).
+                tensor_storage = torch.utils.dlpack.from_dlpack(nve.get_dl_tensor(self.emb_layer))
+                if weight_init is not None:
+                    tensor_storage.copy_(weight_init.detach())
+            else:
+                # The table lives in the given memblock: no dense copy, only a shape placeholder.
+                _copy_weight_init(memblock, weight_init, storage_dtype)
+                tensor_storage = torch.sparse_coo_tensor(size=storage_shape, dtype=storage_dtype, device=self.device)
             self.table_ids = {0: 'gpu'}
         elif layer_type == LayerType.LinearUVM:
             if gpu_cache_size == 0:
                 raise ValueError("GPU cache size > 0 is required for UVM embedding")
             if storage is not None and not isinstance(storage, nve.MemBlock):
                 raise ValueError("LinearUVM requires storage to be a MemBlock or None")
+            if storage is not None and storage.get_type() == nve.MemBlockType.Linear:
+                # Host Linear is superseded by Managed (better CUDA driver page handling);
+                # device Linear puts the whole table on the GPU, which defeats the cache.
+                warnings.warn(
+                    "LinearUVM storage is a LinearMemBlock; use ManagedMemBlock for a host "
+                    "table with a GPU cache (a device LinearMemBlock puts the whole table on "
+                    "the GPU, and the cache adds nothing).", stacklevel=2)
             memblock = storage if storage is not None else nve.ManagedMemBlock(embedding_size, num_embeddings, self.storage_data_type, [self.device_index])
             self.memblock_type = memblock.get_type()
             self.storage = memblock
             self.emb_layer = nve.LinearUVMEmbedding(embedding_size, num_embeddings, self.storage_data_type, memblock, gpu_cache_size, optimize_for_training, self.device_index, self.config)
-            tensor_storage = torch.utils.dlpack.from_dlpack(nve.get_dl_tensor(self.emb_layer, self.storage_data_type))
+            tensor_storage = torch.utils.dlpack.from_dlpack(nve.get_dl_tensor(self.emb_layer))
             if (weight_init != None):
                 tensor_storage.copy_(weight_init)
             self.table_ids = {0: 'gpu_cache'}
@@ -297,36 +370,31 @@ class NVEmbeddingBase(torch.nn.Module):
                 tensor_storage = torch.sparse_coo_tensor(size=storage_shape, dtype=storage_dtype, device=self.device)
                 self.table_ids = {0: 'host'}
             else:
-                if storage is not None and storage.get_type() in (nve.MemBlockType.NVL, nve.MemBlockType.MPI):
+                if storage is not None and (
+                        storage.get_type() in (nve.MemBlockType.NVL, nve.MemBlockType.MPI) or
+                        (storage.get_type() == nve.MemBlockType.Linear and storage.device_ids)):
                     # LinearHostTable's CPU gather/update require host accessible memblock
+                    got = f"memblock_type={storage.get_type()}"
+                    if storage.get_type() == nve.MemBlockType.Linear:
+                        got += f" on GPU {storage.device_ids}"
                     raise ValueError(
-                        f"HostLayer requires a host-accessible memblock; "
-                        f"got memblock_type={storage.get_type()}. Use HostMemBlock, "
-                        f"ManagedMemBlock, UserMemBlock around a pinned tensor, or a "
-                        f"host-side LinearMemBlock (device_id=-1).")
-                if storage is None:
-                    # pin_memory() requires a CUDA driver — skip it for cpu-device HostLayer.
-                    pin = self.device.type != 'cpu'
-                    if weight_init is not None:
-                        tensor_storage = weight_init.detach().to(device="cpu", dtype=storage_dtype).contiguous()
-                        if pin:
-                            tensor_storage = tensor_storage.pin_memory()
-                    else:
-                        tensor_storage = torch.empty(storage_shape, dtype=storage_dtype)
-                        if pin:
-                            tensor_storage = tensor_storage.pin_memory()
-                    memblock = nve.UserMemBlock(tensor_storage.data_ptr(), tensor_storage.nbytes)
-                else:
-                    #user gave both weight_init and memblock (we should consider removing this path)
-                    memblock = storage
-                    if weight_init is not None:
-                        src = weight_init.detach().to(device="cpu", dtype=storage_dtype).contiguous()
-                        # view as uint8: numpy has no bfloat16, and copy_from is a byte copy
-                        memblock.copy_from(src.view(torch.uint8).numpy())
-                    tensor_storage = torch.sparse_coo_tensor(size=storage_shape, dtype=storage_dtype, device=self.device)
+                        f"HostLayer requires a host-accessible memblock; got {got}. Use "
+                        f"HostMemBlock, ManagedMemBlock, or a UserMemBlock around a pinned tensor.")
+                # HostMemBlock is pinned when a CUDA driver is present, plain malloc otherwise.
+                memblock = storage if storage is not None else nve.HostMemBlock(
+                    embedding_size, num_embeddings, self.storage_data_type)
                 self.memblock_type = memblock.get_type()
                 self.storage = memblock
                 self.emb_layer = nve.HostEmbedding(embedding_size, num_embeddings, self.storage_data_type, memblock, self.device_index, self.config)
+                if storage is None:
+                    # weight aliases the owned block (and keeps it alive).
+                    tensor_storage = torch.utils.dlpack.from_dlpack(nve.get_dl_tensor(self.emb_layer))
+                    if weight_init is not None:
+                        tensor_storage.copy_(weight_init.detach())
+                else:
+                    #user gave both weight_init and memblock (we should consider removing this path)
+                    _copy_weight_init(memblock, weight_init, storage_dtype)
+                    tensor_storage = torch.sparse_coo_tensor(size=storage_shape, dtype=storage_dtype, device=self.device)
                 self.table_ids = {0: 'host'}
         else:
             raise ValueError(f"Unknown layer_type: {layer_type}")
@@ -414,6 +482,7 @@ class NVEmbeddingBase(torch.nn.Module):
                 [num_keys, row_bytes] (see nve_dtypes.quantize_rowwise).
             table_id (int, optional): Index of the table in the layer to update, negative implies all. Defaults to -1.
         """
+        _check_forward_inputs(keys)
         self._check_rows(torch.numel(keys), updates, "updates")
         self.emb_layer.update(torch.numel(keys), keys.data_ptr(), updates.data_ptr(), table_id, _current_stream_handle(self.device))
 
@@ -432,6 +501,7 @@ class NVEmbeddingBase(torch.nn.Module):
                 [num_keys, row_bytes] (see nve_dtypes.quantize_rowwise).
             table_id (int) : Index of the table in the layer to insert to
         """
+        _check_forward_inputs(keys)
         self._check_rows(torch.numel(keys), values, "values")
         self.emb_layer.insert(torch.numel(keys), keys.data_ptr(), values.data_ptr(), table_id, _current_stream_handle(self.device))
 
@@ -449,6 +519,7 @@ class NVEmbeddingBase(torch.nn.Module):
             keys (torch.Tensor): Tensor of integer keys to erase
             table_id (int): Index of the table in the layer to erase from
         """
+        _check_forward_inputs(keys)
         self.emb_layer.erase(torch.numel(keys), keys.data_ptr(), table_id, _current_stream_handle(self.device))
 
     def load_from_stream(self, stream):
@@ -537,6 +608,17 @@ class NVEmbeddingBag(NVEmbeddingBase):
         optimize_for_training (bool): Whether to optimize caching for training vs inference. Defaults to True.
         device (torch.device, optional): Device to use for the embedding layer. Defaults to 'cuda', note gpu cache currently unable to move between devices
         id (int, optional): Identifier for the embedding layer. Defaults to None, if None the layer will be assigned a Id automatically. Ids must be unique inside a nested model, in order for serialization to work.
+        bounds_check_mode (str, optional): What a pooled forward does about malformed offsets;
+            stored as config['bounds_check_mode'].
+            'none' (default): no check; pooling clamps a bad bag to the input. Float GPULayer
+                pooling does not, and can read out of bounds.
+            'warning': check every bag, log the first bad one, and pool with the offsets clamped.
+                HostLayer still raises unless the clamped offsets start at 0 and end at
+                len(input).
+            'fatal': check every bag and raise.
+            Clamping makes a decreasing bag empty (zeros) and truncates an overlong one.
+            Backward doesn't clamp: under 'warning' and 'fatal' it raises on offsets that are
+            malformed or don't cover the input exactly; under 'none' they are undefined behavior.
 
     Note:
         'max' pooling (unlike torch.nn.EmbeddingBag) is not implemented.
@@ -558,12 +640,25 @@ class NVEmbeddingBag(NVEmbeddingBase):
                  optimize_for_training: bool = True,
                  device : Optional[torch.device] = None,
                  id : Optional[int] = None,
-                 config: Optional[dict] = None):
+                 config: Optional[dict] = None,
+                 bounds_check_mode: str = "none"):
+        if isinstance(data_type, nve.DataType_t) and nve.is_quant_int4_group(data_type):
+            raise ValueError("Group-wise INT4 supports NVEmbedding only; embedding bags are unsupported")
         # Fail fast on unsupported or mistyped modes.
         if mode != "concat":
             nve_ops.pooling_type_from_mode(mode, weighted=False)
+        if bounds_check_mode not in BOUNDS_CHECK_MODES:
+            raise ValueError(f"bounds_check_mode must be one of {BOUNDS_CHECK_MODES}, "
+                             f"got {bounds_check_mode!r}")
+        if bounds_check_mode != "none":
+            configured = (config or {}).get("bounds_check_mode", bounds_check_mode)
+            if configured != bounds_check_mode:
+                raise ValueError(f"bounds_check_mode={bounds_check_mode!r} conflicts with "
+                                 f"config['bounds_check_mode']={configured!r}")
+            config = {**(config or {}), "bounds_check_mode": bounds_check_mode}
         super().__init__(num_embeddings, embedding_size, data_type, layer_type, gpu_cache_size=gpu_cache_size, host_cache_size=host_cache_size, storage=storage, weight_init=weight_init, optimize_for_training=optimize_for_training, device=device, id=id, config=config)
         self.mode = mode
+        self.bounds_check_mode = self.config.bounds_check_mode
 
     def forward(self, input: torch.Tensor, offsets: Optional[torch.Tensor] = None,
                 per_sample_weights: Optional[torch.Tensor] = None, mode_override: Optional[str] = None):

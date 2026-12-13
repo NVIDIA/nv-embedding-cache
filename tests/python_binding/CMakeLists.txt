@@ -28,4 +28,9 @@ if (NOT NVE_DRIVERLESS_BUILD AND NOT NVE_DISABLE_TORCH_BINDINGS AND TORCH_FOUND)
         nve_inference
         nve-plugin-custom_remote
     )
+
+    # Unit tests of the C++ loader (nve_loader.hpp), which needs the torch headers.
+    add_executable(nve_loader_test nve_loader_test.cu)
+    target_include_directories(nve_loader_test SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+    target_link_libraries(nve_loader_test PRIVATE gtest_main ${TORCH_LIBRARIES} nve-torch-ops nve-common)
 endif()

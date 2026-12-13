@@ -182,6 +182,62 @@ TEST(LayerPoolingValidationTest, EmptyCsrBagsZeroFill) {
   }
 }
 
+// Layers don't check CSR offsets (OffsetChecker is the opt-in check). Malformed bags pool clamped
+// to [0, num_keys] on every layer except the float GPU layer, whose pooling kernel (cuEmbed) doesn't
+// clamp, so malformed offsets are undefined behaviour there and aren't run.
+// Host pooling (Host, HierWithoutGPU) also requires offsets[0] == 0 and offsets[last] == num_keys.
+TEST(LayerPoolingValidationTest, MalformedOffsetsPoolClamped) {
+  const LayerKind layers[] = {LayerKind::GPU, LayerKind::LinearUVM, LayerKind::HierWithGPU,
+                              LayerKind::Host, LayerKind::HierWithoutGPU};
+  // {offsets over 6 keys, malformed}
+  const std::vector<std::pair<std::vector<int64_t>, bool>> cases{
+      {{0, 2, 1, 6}, true},    // decreasing
+      {{0, 1, 100, 6}, true},  // overlong
+      {{0, 7, 6}, true},       // past the keys
+      {{-1, 2, 6}, true},      // negative start
+      {{0, 2, 9}, true},       // last offset past the keys
+      {{0, 2, 4, 6}, false},   // well formed
+  };
+
+  for (LayerKind layer : layers) {
+    if (layer != LayerKind::Host && layer != LayerKind::HierWithoutGPU && !gpu_available()) {
+      continue;
+    }
+#ifndef NVE_FEATURE_PHMAP_PLUGIN
+    if (layer == LayerKind::HierWithoutGPU) {
+      continue;
+    }
+#endif
+    const bool host_pooling = layer == LayerKind::Host || layer == LayerKind::HierWithoutGPU;
+    LayerPoolCase c;
+    c.layer        = layer;
+    c.pooling      = PoolingType_t::Sum;
+    c.sparse       = SparseType_t::CSR;
+    c.in_dtype     = DataType_t::Float32;
+    c.out_dtype    = DataType_t::Float32;
+    c.weight_dtype = DataType_t::Unknown;
+    c.key_is_int64 = true;
+    c.value_count  = 8;
+    c.hotness      = 2;
+    c.num_keys     = 6;
+    c.num_rows     = 16;
+    for (const auto& [offsets, malformed] : cases) {
+      SCOPED_TRACE(CaseLabel(c) + " offsets[0]=" + std::to_string(offsets[0]) +
+                   " offsets[last]=" + std::to_string(offsets.back()));
+      if (malformed && layer == LayerKind::GPU) {
+        continue;
+      }
+      std::string error;
+      if (host_pooling && offsets[0] != 0) {
+        error = "CSR offsets must start at 0";
+      } else if (host_pooling && offsets.back() != c.num_keys) {
+        error = "trailing sentinel";
+      }
+      RunBoundsCheckCase(c, offsets, error);
+    }
+  }
+}
+
 // A padded output stride is a hard error on the GPU-backed layers (their pool/dequant kernels
 // derive the embedding width from the stride) and a supported layout on the CPU pooling path.
 // Covers both the float and the rowwise-quantized dequant paths.

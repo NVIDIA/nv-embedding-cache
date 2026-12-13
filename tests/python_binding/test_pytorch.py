@@ -28,6 +28,7 @@ import pynve.torch.nve_ps as nve_ps
 import nvtx
 import pytest
 import threading
+import gc
 import torch
 from conftest import requires_nvhm, make_layer, make_nvhm_ps
 
@@ -239,6 +240,20 @@ def test_pytorch_init_hierarchical_nvhm():
         )
     hierarchical_emb_layer = nve_layers.NVEmbedding(num_embeddings, embed_size, torch.float32, layer_type=nve_layers.LayerType.Hierarchical, gpu_cache_size=cache_size, host_cache_size=cache_size, storage=nvhm_ps, optimize_for_training=False)
 
+@requires_nvhm
+def test_set_ps_table_without_remote_raises():
+    """set_ps_table on a layer created without a remote table raises instead of crashing."""
+    embed_size = 16
+    layer = nve.HierarchicalEmbedding(embed_size, nve.DataType_t.Float32, 1 << 20, 0, None, 0, False, 0,
+                                      nve.EmbedLayerConfig())
+    ps = nve_ps.NVEParameterServer(64, embed_size, torch.float32)
+    with pytest.raises(RuntimeError, match="remote"):
+        layer.set_ps_table(ps.parameter_server)
+
+def test_base_binding_is_not_constructible():
+    with pytest.raises(TypeError):
+        nve.NVEmbedBinding(0, 16, nve.DataType_t.Float32, nve.EmbedLayerConfig())
+
 def test_pytorch_init_hierarchical_redis():
     num_embeddings = 100000
     embed_size = 2
@@ -392,7 +407,48 @@ def test_pytorch_managed_memblock():
     keys = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.int64, device=torch.device("cuda"))
     out = nv_uvm_emb_layer(keys)
     assert torch.equal(out, torch.zeros(10, 2, device=torch.device("cuda")))
-    
+
+def test_pytorch_linear_uvm_weight_outlives_layer():
+    # The DLPack weight must keep the layer's default ManagedMemBlock alive.
+    num_embeddings = 1000
+    embed_size = 8
+    weight_init = torch.arange(num_embeddings * embed_size, dtype=torch.float32).reshape(num_embeddings, embed_size)
+    layer = nve_layers.NVEmbedding(num_embeddings, embed_size, torch.float32, layer_type=nve_layers.LayerType.LinearUVM, gpu_cache_size=128*1024, weight_init=weight_init, optimize_for_training=False)
+    sd = layer.state_dict()
+    del layer
+    gc.collect()
+    torch.cuda.synchronize()
+    assert torch.equal(sd["weight"].cpu(), weight_init)
+
+def test_get_dl_tensor_legacy_dtype_arg():
+    # The (layer, dtype) form must keep working and reject a dtype other than the layer's.
+    layer = nve_layers.NVEmbedding(100, 8, torch.float32, layer_type=nve_layers.LayerType.LinearUVM,
+                                   gpu_cache_size=128*1024, optimize_for_training=False)
+    t = torch.utils.dlpack.from_dlpack(nve.get_dl_tensor(layer.emb_layer, layer.storage_data_type))
+    assert t.data_ptr() == layer.weight.data_ptr()
+    with pytest.raises(Exception, match="doesn't match layer data type"):
+        nve.get_dl_tensor(layer.emb_layer, nve.DataType_t.Float16)
+
+@pytest.mark.parametrize("layer_type, mb_type", [
+    (nve_layers.LayerType.GPULayer, nve.MemBlockType.Linear),
+    (nve_layers.LayerType.HostLayer, nve.MemBlockType.Host),
+])
+def test_pytorch_default_memblock_weight_outlives_layer(layer_type, mb_type):
+    # Default storage is an owned, exportable memblock; the DLPack weight aliases it and keeps it alive.
+    num_embeddings = 1000
+    embed_size = 8
+    weight_init = torch.arange(num_embeddings * embed_size, dtype=torch.float32).reshape(num_embeddings, embed_size)
+    layer = nve_layers.NVEmbedding(num_embeddings, embed_size, torch.float32, layer_type=layer_type, weight_init=weight_init, optimize_for_training=False)
+    assert layer.memblock_type == mb_type
+    assert layer.weight.data_ptr() == layer.storage.get_handle()
+    keys = torch.tensor([0, 7, 999], dtype=torch.int64, device=torch.device("cuda"))
+    assert torch.equal(layer(keys).cpu(), weight_init[keys.cpu()])
+    sd = layer.state_dict()
+    del layer
+    gc.collect()
+    torch.cuda.synchronize()
+    assert torch.equal(sd["weight"].cpu(), weight_init)
+
 @requires_nvhm
 def test_pytorch_load_from_binary_file():
     import numpy as np
@@ -492,6 +548,22 @@ def test_pytorch_update():
     layer.update(keys, updates)
     out = layer(keys)
     assert torch.equal(out, updates.reshape(5, 2).to(device='cuda'))
+
+def test_pytorch_modify_rejects_bad_keys():
+    # update/insert/erase hand keys.data_ptr() to an int64-keyed binding, like forward().
+    weight_init = torch.zeros(100, 2, dtype=torch.float32)
+    layer = nve_layers.NVEmbedding(100, 2, torch.float32, nve_layers.LayerType.LinearUVM, gpu_cache_size=1*1024, weight_init=weight_init, optimize_for_training=False)
+    ids = torch.tensor([[1, 50], [2, 60]], dtype=torch.int64, device='cuda')
+    vals = torch.ones(2, 2, dtype=torch.float32, device='cuda')
+    for bad_keys, err in ((ids[:, 0], ValueError), (ids[:, 0].contiguous().to(torch.int32), TypeError)):
+        with pytest.raises(err):
+            layer.update(bad_keys, vals)
+        with pytest.raises(err):
+            layer.insert(bad_keys, vals, table_id=0)
+        with pytest.raises(err):
+            layer.erase(bad_keys, table_id=0)
+    # Nothing was written through the rejected calls.
+    assert torch.equal(layer(torch.tensor([1, 2, 50], dtype=torch.int64, device='cuda')), torch.zeros(3, 2, device='cuda'))
 
 @requires_nvhm
 def test_pytorch_erase():
@@ -701,7 +773,7 @@ def test_pytorch_pooling_non_default_device():
     device = torch.device("cuda:1")
     layer = nve_layers.NVEmbeddingBag(10000, 2, torch.float32, layer_type=nve_layers.LayerType.LinearUVM, mode='sum', gpu_cache_size=1*1024, weight_init=torch.zeros(10000, 2, dtype=torch.float32), optimize_for_training=False, device=device)
     keys = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int64, device=device)
-    offsets = torch.tensor([0, 3, 6], dtype=torch.int64, device=device)
+    offsets = torch.tensor([0, 3, 5], dtype=torch.int64, device=device)
     out = layer(keys, offsets)
     assert torch.equal(out, torch.zeros(2, 2, device=device))
 
@@ -900,6 +972,27 @@ def test_pytorch_user_memblock():
     torch.cuda.current_stream().synchronize()
     assert (res == 1.0).all(), "Output should be all ones"
 
+
+# A GPULayer over a user memblock must store weight_init in that memblock and not allocate a
+# second, dense copy of the table.
+def test_gpu_layer_storage_weight_init():
+    num_embeddings = 2**18
+    embed_size = 64  # 64 MiB table
+    table_bytes = num_embeddings * embed_size * 4
+    memblock = nve.LinearMemBlock(embed_size, num_embeddings, nve.DataType_t.Float32, 0)
+    weight_init = torch.arange(num_embeddings, dtype=torch.float32).unsqueeze(1).expand(num_embeddings, embed_size)
+    torch.cuda.synchronize()
+    allocated_before = torch.cuda.memory_allocated()
+    emb_layer = nve_layers.NVEmbedding(num_embeddings, embed_size, torch.float32,
+                                       layer_type=nve_layers.LayerType.GPULayer, storage=memblock,
+                                       weight_init=weight_init, device=torch.device("cuda", 0))
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() - allocated_before < table_bytes // 2, \
+        "GPULayer allocated a dense table copy next to the given storage"
+    keys = torch.tensor([0, 1, 1000, num_embeddings - 1], device="cuda", dtype=torch.int64)
+    res = emb_layer(keys)
+    torch.cuda.current_stream().synchronize()
+    assert torch.equal(res, weight_init[keys.cpu()].cuda()), "weight_init was not copied into the storage"
 
 # ---------------------------------------------------------------------------
 # Miss handling through the layer config:
@@ -1117,6 +1210,38 @@ def test_pytorch_bag_mean_backward(layer_type):
 
 
 @pytest.mark.parametrize("layer_type", LINEAR_LAYERS, ids=["gpu", "uvm"])
+@pytest.mark.parametrize("bag_mode", [None, "sum"], ids=["embedding", "bag"])
+@pytest.mark.parametrize("loss_kind", ["cat", "sum"])
+def test_pytorch_backward_non_contiguous_grad(layer_type, bag_mode, loss_kind):
+    # cat(dim=1) hands backward strided views; sum() hands it a stride-0 expanded grad.
+    num_embeddings, embed_size = 100, 8
+    if bag_mode is None:
+        ref = torch.nn.Embedding(num_embeddings, embed_size, sparse=True, device="cuda")
+    else:
+        ref = torch.nn.EmbeddingBag(num_embeddings, embed_size, mode=bag_mode, sparse=True,
+                                    include_last_offset=True, device="cuda")
+    gpu_cache_size = 1024 * 1024 if layer_type == nve_layers.LayerType.LinearUVM else 0
+    layer = make_layer(num_embeddings, embed_size, torch.float32, layer_type, torch.device("cuda"),
+                       weight_init=ref.weight, gpu_cache_size=gpu_cache_size, bag_mode=bag_mode,
+                       optimize_for_training=True)
+    keys_a = torch.tensor([1, 2, 2, 3], dtype=torch.int64, device="cuda")
+    keys_b = torch.tensor([4, 5, 6, 1], dtype=torch.int64, device="cuda")
+    offsets = torch.tensor([0, 1, 4], dtype=torch.int64, device="cuda")
+
+    def loss(module):
+        args = () if bag_mode is None else (offsets,)
+        out = torch.cat([module(keys_a, *args), module(keys_b, *args)], dim=1)
+        if loss_kind == "sum":
+            return out.sum()
+        return (out * torch.arange(out.numel(), device="cuda").reshape(out.shape)).sum()
+
+    loss(ref).backward()
+    loss(layer).backward()
+    torch.cuda.synchronize()
+    assert torch.allclose(layer.weight.grad.to_dense(), ref.weight.grad.to_dense())
+
+
+@pytest.mark.parametrize("layer_type", LINEAR_LAYERS, ids=["gpu", "uvm"])
 @pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
 @pytest.mark.parametrize("default_mode", ["sum", "mean", "concat"])
 @pytest.mark.skipif(not nve_layers.HAS_TORCH_OPS, reason="torch custom ops not built")
@@ -1165,6 +1290,32 @@ def test_pytorch_bag_mode_override(layer_type, training, default_mode):
         sum(output.square().sum() for output in outputs).backward()
         sum(output.square().sum() for output in expected_outputs).backward()
         torch.testing.assert_close(bag.weight.grad.to_dense(), ref_weight.grad.to_dense())
+
+
+@pytest.mark.parametrize("legacy_ops", [False, True], ids=["torch_ops", "legacy"])
+def test_pytorch_bag_backward_fp16_weights_fp32_table(legacy_ops, monkeypatch):
+    # LinearUVM forward accepts fp16 per_sample_weights on an fp32 table; backward must too.
+    # (GPULayer forward rejects the mismatch.)
+    if legacy_ops:
+        monkeypatch.setattr(nve_layers, "HAS_TORCH_OPS", False)
+    elif not nve_layers.HAS_TORCH_OPS:
+        pytest.skip("torch custom ops not built")
+    ref = torch.nn.EmbeddingBag(100, 8, mode="sum", sparse=True, include_last_offset=True, device="cuda")
+    bag = make_layer(100, 8, torch.float32, nve_layers.LayerType.LinearUVM, torch.device("cuda"),
+                     weight_init=ref.weight, gpu_cache_size=1024 * 1024, bag_mode="sum",
+                     optimize_for_training=True)
+    keys = torch.tensor([1, 2, 2, 3, 4, 5, 6], device="cuda")
+    offsets = torch.tensor([0, 2, 2, 7], device="cuda")
+    sample_weights = torch.arange(1, 8, dtype=torch.float16, device="cuda") / 8  # exact in fp16
+
+    out = bag(keys, offsets, per_sample_weights=sample_weights)
+    expected = ref(keys, offsets, per_sample_weights=sample_weights.float())
+    torch.testing.assert_close(out, expected)
+    grad = torch.arange(out.numel(), dtype=torch.float32, device="cuda").reshape(out.shape)
+    out.backward(grad)
+    expected.backward(grad)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(bag.weight.grad.to_dense(), ref.weight.grad.to_dense())
 
 
 @pytest.mark.parametrize("default_mode", ["sum", "mean", "concat"])

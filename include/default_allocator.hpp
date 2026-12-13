@@ -48,7 +48,7 @@ public:
   static constexpr size_t DEFAULT_HOST_ALLOC_THRESHOLD = 1ULL << 30; // 1GB
 
   DefaultAllocator(size_t host_alloc_threshold_bytes);
-  virtual ~DefaultAllocator() override = default;
+  virtual ~DefaultAllocator() override;
   virtual cudaError_t device_allocate(void** ptr, size_t sz, int device_id = -1) noexcept override;
   virtual cudaError_t device_free(void* ptr, int device_id = -1) noexcept override;
   virtual cudaError_t device_allocate_async(void** ptr, size_t sz, cudaStream_t stream, int device_id = -1) noexcept override;
@@ -56,14 +56,23 @@ public:
   virtual cudaError_t host_allocate(void** ptr, size_t sz) noexcept override;
   virtual cudaError_t host_free(void* ptr) noexcept override;
 
+protected:
+  // Huge page size (as bits) to back a host allocation of sz bytes, 0 for none. Virtual so tests
+  // can force a page size the system can't provide.
+  virtual size_t hugepage_bits_for(size_t sz) const noexcept { return get_largest_hugepage_bits(sz); }
+
 private:
   // The default allocator is a process-wide singleton shared by every context, so the bookkeeping
   // maps below are guarded.
   std::mutex mutex_;
   std::unordered_map<int,cudaMemPool_t> mem_pools_;
   cudaMemPool_t get_mem_pool(int device) noexcept;
+  // No CUDA driver: malloc below the threshold, else an unregistered huge page mapping.
+  cudaError_t driverless_host_allocate(void** ptr, size_t sz) noexcept;
+  // Forget a host_mmap_allocations_ entry; returns its size, 0 if ptr is not a tracked mapping.
+  size_t untrack_mapping(void* ptr) noexcept;
   const size_t host_alloc_threshold_;
-  std::unordered_map<void*, size_t> host_mmap_allocations_;
+  std::unordered_map<void*, size_t> host_mmap_allocations_;  // mmap'd host buffers and their sizes
 };
 
 }  // namespace nve

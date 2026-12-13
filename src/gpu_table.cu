@@ -192,9 +192,19 @@ class GPUTableExecutionContext: public ExecutionContext {
   }
 };
 
+// Host threads cannot write device-only memory: accumulate into such a UVM table on the GPU.
+static GPUTableConfig resolve_uvm_accumulate(GPUTableConfig config) {
+  if (config.uvm_table && config.uvm_cpu_accumulate &&
+      pointer_memory_type(config.uvm_table) == cudaMemoryTypeDevice) {
+    NVE_LOG_INFO_("uvm_table is device memory: update_accumulate uses the GPU kernel instead of CPU threads");
+    config.uvm_cpu_accumulate = false;
+  }
+  return config;
+}
+
 template <typename KeyType>
 GpuTable<KeyType>::GpuTable(const GPUTableConfig& config, allocator_ptr_t allocator)
-    : config_(config) {
+    : config_(resolve_uvm_accumulate(config)) {
   using CacheTypeDevice = nve::CacheSADeviceModify<KeyType, KeyType>;
   using CacheTypeHost = nve::CacheSAHostModify<KeyType, KeyType>;
 
@@ -208,6 +218,9 @@ GpuTable<KeyType>::GpuTable(const GPUTableConfig& config, allocator_ptr_t alloca
              "The PipelineGather kernel mode splits the gather on the miss count and requires count_misses");
   allocator_ = allocator ? allocator : GetDefaultAllocator();
   NVE_CHECK_(allocator_ != nullptr, "Failed to get default allocator");
+
+  // Cache memory is allocated on the current device: make it the table's device.
+  ScopedDevice scope_device(config_.device_id);
 
   // Create cache
   typename CacheType::CacheConfig cfg;
@@ -234,6 +247,9 @@ GpuTable<KeyType>::GpuTable(const GPUTableConfig& config, allocator_ptr_t alloca
 template <typename KeyType>
 GpuTable<KeyType>::~GpuTable() {
   NVE_CHECK_(contexts_->empty(), "GPUTable destroyed with existing execution contexts");
+  // Free the cache memory with the table's device current.
+  ScopedDevice scope_device(config_.device_id);
+  cache_.reset();
 }
 
 template <typename KeyType>
@@ -436,6 +452,21 @@ void GpuTable<KeyType>::find(context_ptr_t& ctx, int64_t num_keys, buffer_ptr<co
   bitmask64_t* hit_mask_buf =
       hit_mask ? hit_mask->access_buffer(cudaMemoryTypeDevice, true /*copy_content*/, lookup_stream) : nullptr;
   void* values_buf = values ? values->access_buffer(cudaMemoryTypeDevice, false /*copy_content*/, lookup_stream) : nullptr;
+
+  // hit_mask and values are optional (Table::find contract), but the lookup kernels always read
+  // the mask and write rows: back missing ones with context scratch buffers.
+  if (!hit_mask_buf && !config_.uvm_table) {
+    const size_t hit_mask_size = to_uint(ceil_div(num_keys, bitmask64::num_bits)) * sizeof(bitmask64_t);
+    hit_mask_buf = static_cast<bitmask64_t*>(ctx->get_buffer("find_hit_mask", hit_mask_size, false /*host_alloc*/));
+    NVE_CHECK_(cudaMemsetAsync(hit_mask_buf, 0, hit_mask_size, lookup_stream));
+  }
+  // The lookup kernels write a full row per key at value_stride.
+  NVE_CHECK_ARG_(!values_buf || value_stride >= config_.row_size_in_bytes,
+                 "Value stride is smaller than the row size");
+  if (!values_buf) {
+    value_stride = config_.row_size_in_bytes;
+    values_buf = ctx->get_buffer("find_values", to_uint(num_keys) * to_uint(value_stride), false /*host_alloc*/);
+  }
 
   auto gpu_table_ctx = std::dynamic_pointer_cast<GPUTableExecutionContext<KeyType>>(ctx);
   NVE_CHECK_(gpu_table_ctx != nullptr, "Invalid GPU table context");
@@ -749,6 +780,22 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
   auto gpu_table_ctx = std::dynamic_pointer_cast<GPUTableExecutionContext<KeyType>>(ctx);
   NVE_CHECK_(gpu_table_ctx != nullptr, "Invalid GPU table context");
 
+  // The cache and UVM accumulate kernels read rows and updates as the same element type.
+  NVE_CHECK_ARG_(config_.value_dtype == update_dtype, "Unsupported update type combination"); // TODO: support other type combinations
+
+  // Validate the UVM path up front: failing after the cache update would leave cache and UVM out of sync.
+  const bool update_uvm = config_.uvm_table && !config_.disable_uvm_update;
+  if (update_uvm) {
+    NVE_CHECK_ARG_(update_dtype == DataType_t::Float32 || update_dtype == DataType_t::Float16,
+                   "Unsupported update type for UVM accumulate");
+    NVE_CHECK_ARG_(update_size % dtype_size(update_dtype) == 0, "Update size must be a multiple of the element size");
+    // The UVM accumulate kernels index updates in elements, not bytes.
+    NVE_CHECK_ARG_(update_stride % dtype_size(update_dtype) == 0, "Update stride must be a multiple of the element size");
+    if (config_.uvm_cpu_accumulate) {
+      NVE_CHECK_ARG_(update_size == update_stride, "CPU UVM accumulate requires tightly packed updates");
+    }
+  }
+
   auto update_ec_type = TRSDataToEC(update_dtype);
   auto table_ec_type = TRSDataToEC(config_.value_dtype);
   auto mod_ctx{gpu_table_ctx->modify_context()};
@@ -802,7 +849,7 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
   }
 
   // Update the UVM table
-  if (config_.uvm_table && !config_.disable_uvm_update) {
+  if (update_uvm) {
     const auto keys_buffer_size = sizeof(KeyType) * num_keys;
     auto keys_bw = std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys_buf, keys_buffer_size);
 
@@ -826,10 +873,7 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
     if (config_.uvm_cpu_accumulate) {
       const void* h_keys = keys_bw->access_buffer(cudaMemoryTypeHost, true /*copy_content*/, sc.queue_stream);
 
-      // copy updates to host
-      NVE_CHECK_(update_size == update_stride, "Assuming updates are tightly packed");
-      // Both host paths below reinterpret the table rows and the updates as the same element type.
-      NVE_CHECK_(config_.value_dtype == update_dtype, "Unsupported update type combination"); // TODO: support other type combinations
+      // copy updates to host (tightly packed, checked above)
       const auto update_buffer_size = num_keys * update_stride;
       void* h_updates = ctx->get_buffer("h_updates_uvm_accumulate", update_buffer_size,
                                         true /*host_alloc*/); // Create a temporary buffer for host updates (not using wrapper so we can manually copy updates in parts)
@@ -871,7 +915,6 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
         const KeyType* typed_keys = reinterpret_cast<const KeyType*>(h_keys);
         const auto row_size = config_.row_size_in_bytes;
         const auto num_rows = static_cast<uint64_t>(config_.uvm_num_rows);
-        NVE_CHECK_(update_size % dtype_size(update_dtype) == 0);
         const auto elements_per_row = update_size / dtype_size(update_dtype);
 
         const auto update_launcher_task{[=, copy_events = std::move(copy_events)]() {
@@ -1038,7 +1081,6 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
       switch (update_dtype) {
           case DataType_t::Float32:
             {
-              NVE_CHECK_(config_.value_dtype == DataType_t::Float32);
               uint32_t embedding_width = static_cast<uint32_t>(config_.row_size_in_bytes / sizeof(float));
               uint32_t value_stride_elements = static_cast<uint32_t>(update_stride / sizeof(float));
               UpdateAccumulateTable<KeyType, float>(
@@ -1055,7 +1097,6 @@ void GpuTable<KeyType>::update_accumulate(context_ptr_t& ctx, int64_t num_keys, 
             break;
           case DataType_t::Float16:
             {
-              NVE_CHECK_(config_.value_dtype == DataType_t::Float16);
               uint32_t embedding_width = static_cast<uint32_t>(config_.row_size_in_bytes / sizeof(__half));
               uint32_t value_stride_elements = static_cast<uint32_t>(update_stride / sizeof(__half));
               UpdateAccumulateTable<KeyType, __half>(

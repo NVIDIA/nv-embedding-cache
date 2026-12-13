@@ -208,7 +208,7 @@ variables:
 
 .gpu_runner:
   variables:
-    CI_CRUN_QUERY: "gpu.product_name=*L40 and cpu.arch=x86_64"
+    CI_CRUN_QUERY: 'cpu.arch=x86_64 and (gpu.product_name="NVIDIA L40" or gpu.product_name="NVIDIA H100 PCIe")'
     CI_CRUN_GPUS: "1"
     CI_CRUN_QOS: "batch-short"
     CI_CRUN_EXCLUSIVE: "true"

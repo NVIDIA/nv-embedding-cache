@@ -141,6 +141,50 @@ struct QuantizationHelper<DataType_t::QUint8RowwiseF16>
     constexpr static const size_t element_size = sizeof(uint8_t);
 };
 
+template<>
+struct QuantizationHelper<DataType_t::QInt4Group32F16>
+{
+    using Vec4 = uchar2;
+    using ParamType = __half;
+    constexpr static const bool has_scale = false;
+    constexpr static const bool has_offset = false;
+    constexpr static const size_t element_size = sizeof(uint8_t);
+    constexpr static const uint32_t group_size = 32;
+};
+
+template<>
+struct QuantizationHelper<DataType_t::QInt4Group32F32>
+{
+    using Vec4 = uchar2;
+    using ParamType = float;
+    constexpr static const bool has_scale = false;
+    constexpr static const bool has_offset = false;
+    constexpr static const size_t element_size = sizeof(uint8_t);
+    constexpr static const uint32_t group_size = 32;
+};
+
+template<>
+struct QuantizationHelper<DataType_t::QInt4Group16F16>
+{
+    using Vec4 = uchar2;
+    using ParamType = __half;
+    constexpr static const bool has_scale = false;
+    constexpr static const bool has_offset = false;
+    constexpr static const size_t element_size = sizeof(uint8_t);
+    constexpr static const uint32_t group_size = 16;
+};
+
+template<>
+struct QuantizationHelper<DataType_t::QInt4Group16F32>
+{
+    using Vec4 = uchar2;
+    using ParamType = float;
+    constexpr static const bool has_scale = false;
+    constexpr static const bool has_offset = false;
+    constexpr static const size_t element_size = sizeof(uint8_t);
+    constexpr static const uint32_t group_size = 16;
+};
+
 // Size in bytes of the dequantized value type (QuantizationHelper::ParamType) for a runtime data
 // type. Used to convert an output row stride (in bytes) into an element count. Returns 0 for
 // unsupported types (callers should only pass value/output types: *F32 -> float, *F16 -> __half).
@@ -278,6 +322,46 @@ inline half2 __device__ dequantize<QuantizationHelper<DataType_t::QUint8RowwiseF
 template<>
 inline __half __device__ dequantize<QuantizationHelper<DataType_t::QUint8RowwiseF16>, __half, uint8_t>(const uint8_t& el_quantized, const __half& scale, const __half& offset) {
   return __float2half(float(el_quantized) * __half2float(scale) + __half2float(offset));
+}
+
+template<>
+inline half4 __device__ dequantize<QuantizationHelper<DataType_t::QInt4Group32F16>, half4, uchar2>(const uchar2& el_quantized, const __half& scale, const __half& offset) {
+  half4 tmp;
+  tmp.x = __float2half(float((el_quantized.x & 0x0f) - 7) * __half2float(scale));
+  tmp.y = __float2half(float((el_quantized.x >> 4) - 7) * __half2float(scale));
+  tmp.z = __float2half(float((el_quantized.y & 0x0f) - 7) * __half2float(scale));
+  tmp.w = __float2half(float((el_quantized.y >> 4) - 7) * __half2float(scale));
+  return tmp;
+}
+
+template<>
+inline float4 __device__ dequantize<QuantizationHelper<DataType_t::QInt4Group32F32>, float4, uchar2>(const uchar2& el_quantized, const float& scale, const float& offset) {
+  float4 tmp;
+  tmp.x = float((el_quantized.x & 0x0f) - 7) * scale;
+  tmp.y = float((el_quantized.x >> 4) - 7) * scale;
+  tmp.z = float((el_quantized.y & 0x0f) - 7) * scale;
+  tmp.w = float((el_quantized.y >> 4) - 7) * scale;
+  return tmp;
+}
+
+template<>
+inline half4 __device__ dequantize<QuantizationHelper<DataType_t::QInt4Group16F16>, half4, uchar2>(const uchar2& el_quantized, const __half& scale, const __half& offset) {
+  half4 tmp;
+  tmp.x = __float2half(float((el_quantized.x & 0x0f) - 7) * __half2float(scale));
+  tmp.y = __float2half(float((el_quantized.x >> 4) - 7) * __half2float(scale));
+  tmp.z = __float2half(float((el_quantized.y & 0x0f) - 7) * __half2float(scale));
+  tmp.w = __float2half(float((el_quantized.y >> 4) - 7) * __half2float(scale));
+  return tmp;
+}
+
+template<>
+inline float4 __device__ dequantize<QuantizationHelper<DataType_t::QInt4Group16F32>, float4, uchar2>(const uchar2& el_quantized, const float& scale, const float& offset) {
+  float4 tmp;
+  tmp.x = float((el_quantized.x & 0x0f) - 7) * scale;
+  tmp.y = float((el_quantized.x >> 4) - 7) * scale;
+  tmp.z = float((el_quantized.y & 0x0f) - 7) * scale;
+  tmp.w = float((el_quantized.y >> 4) - 7) * scale;
+  return tmp;
 }
 
 template<typename DataType>

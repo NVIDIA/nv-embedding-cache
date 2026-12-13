@@ -40,6 +40,19 @@ constructs an `nve::ParameterServerTable` via the plugin-based ctor —
 `samples/common/custom_remote_plugin/`) is `dlopen`'d at runtime by the
 host-table loader, so the binary has no link-time dependency on it.
 
+A model built around an `NVEmbeddingBagCollection` (several tables looked up
+concurrently in one op) takes the collection's flat `(values, offsets)` inputs
+instead of keys. Pass `--collection`: the binary spreads its keys over the
+collection's features, one key per bag, and prints each pooled row:
+
+```bash
+./<build_folder>/bin/nve_inference <collection_export_dir> --collection
+```
+
+`LayerDirectory` rebuilds the collection from the `collections` section of
+`metadata.json` (schema v3) over the already-loaded table layers and registers
+it under the collection's marker constant.
+
 The C++ program:
 1. Loads the AOT model via `AOTIModelPackageLoader`
 2. Constructs `nve::LayerDirectory`, which reads `metadata.json`, creates the

@@ -100,11 +100,12 @@ cudaError_t call_cache_query_uvm(const IndexT* d_keys, const size_t len,
     const uint32_t nBlock = static_cast<uint32_t>(len / blockSize + std::min(len % blockSize, (size_t)1));
     dim3 gridDims(nBlock);
     dim3 blockDims(blockX, blockY);
-    if (data.row_size_in_bytes % sizeof(uint4) == 0)
+    // Output rows start at multiples of stride, so the vector width must divide both.
+    if (data.row_size_in_bytes % sizeof(uint4) == 0 && stride % sizeof(uint4) == 0)
     {
         query_uvm<IndexT, blockX, blockY, uint4><<<gridDims, blockDims, 0, stream>>>(d_keys, len, d_values, d_table, data, curr_table, stride);
     }
-    else if (data.row_size_in_bytes % sizeof(uint32_t) == 0)
+    else if (data.row_size_in_bytes % sizeof(uint32_t) == 0 && stride % sizeof(uint32_t) == 0)
     {
         query_uvm<IndexT, blockX, blockY, uint32_t><<<gridDims, blockDims, 0, stream>>>(d_keys, len, d_values, d_table, data, curr_table, stride);
     }

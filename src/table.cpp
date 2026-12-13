@@ -44,7 +44,9 @@ NVE_DEFINE_JSON_ENUM_CONVERSION_(DataType_t, DataType_t::Unknown, DataType_t::Fl
                                  DataType_t::Float16, DataType_t::BFloat, DataType_t::E4M3,
                                  DataType_t::E5M2, DataType_t::Float64,
                                  DataType_t::QInt8RowwiseF32, DataType_t::QInt8RowwiseF16,
-                                 DataType_t::QUint8RowwiseF32, DataType_t::QUint8RowwiseF16)
+                                 DataType_t::QUint8RowwiseF32, DataType_t::QUint8RowwiseF16,
+                                 DataType_t::QInt4Group32F16, DataType_t::QInt4Group32F32,
+                                 DataType_t::QInt4Group16F16, DataType_t::QInt4Group16F32)
 
 Table::Table() { NVE_LOG_VERBOSE_("Constructing table #", this); }
 

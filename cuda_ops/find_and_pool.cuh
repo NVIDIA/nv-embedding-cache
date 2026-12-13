@@ -35,11 +35,15 @@ inline void validate_find_and_pool_data_types(PoolingType_t pooling_type, DataTy
     case DataType_t::Float32:
     case DataType_t::QInt8RowwiseF32:
     case DataType_t::QUint8RowwiseF32:
+    case DataType_t::QInt4Group32F32:
+    case DataType_t::QInt4Group16F32:
       required_output_dtype = DataType_t::Float32;
       break;
     case DataType_t::Float16:
     case DataType_t::QInt8RowwiseF16:
     case DataType_t::QUint8RowwiseF16:
+    case DataType_t::QInt4Group32F16:
+    case DataType_t::QInt4Group16F16:
       required_output_dtype = DataType_t::Float16;
       break;
     default:
@@ -55,6 +59,8 @@ inline void validate_find_and_pool_data_types(PoolingType_t pooling_type, DataTy
     return;
   }
 
+  NVE_CHECK_ARG_(!is_quant_int4_group(value_dtype),
+                 "Group-wise INT4 supports lookup with Concatenate only");
   NVE_CHECK_(acc_dtype == DataType_t::Float32,
              "Unsupported find_and_pool accumulator type ", acc_dtype,
              ": only Float32 accumulation is supported");
@@ -72,6 +78,12 @@ inline void validate_find_and_pool_data_types(PoolingType_t pooling_type, DataTy
 // stride.
 inline void validate_pool_output_stride(DataType_t value_dtype, int64_t row_size_in_bytes,
                                         int64_t output_stride) {
+  if (is_quant_int4_group(value_dtype)) {
+    NVE_CHECK_ARG_(output_stride == row_num_elements(value_dtype, row_size_in_bytes) *
+                                        dtype_size(quantized_output_dtype(value_dtype)),
+                   "Group-wise INT4 output stride must be one complete decoded row");
+    return;
+  }
   const int64_t out_elem_bytes = static_cast<int64_t>(value_size_in_bytes(value_dtype));
   NVE_CHECK_ARG_(output_stride > 0 && output_stride % out_elem_bytes == 0,
                  "Pooled/dequantized output stride must be a whole number of output elements");

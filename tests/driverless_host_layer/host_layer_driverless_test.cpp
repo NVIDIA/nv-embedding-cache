@@ -26,20 +26,26 @@
 
 #include <gtest/gtest.h>
 
+#include "cuda_ops/cuda_common.h"
 #include "include/common.hpp"
+#include "include/default_allocator.hpp"
 #include "include/host_embedding_layer.hpp"
 #include "include/linear_host_table.hpp"
 #include "include/memblock.hpp"
 #include "include/nve_types.hpp"
 #include "include/serialization.hpp"
+#include <sys/prctl.h>
 #include "tests/host_layer_test_utils.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace nve {
@@ -366,6 +372,122 @@ TEST(QuantRowGeometry, RawRowSerializationRoundTrip) {
   stream.seek(0);
   fmt.load_tensor_from_stream(stream, kLayerId, dst);
   EXPECT_EQ(std::memcmp(src_block->get_ptr(), dst_block->get_ptr(), src_block->get_size_in_bytes()), 0);
+}
+
+// True if THP can back a MADV_HUGEPAGE region in this process: system mode "always" or "madvise",
+// and THP not disabled for the process (prctl PR_SET_THP_DISABLE, also inherited across fork / exec).
+bool thp_usable() {
+  std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+  std::string mode;
+  std::getline(f, mode);
+  const bool system_enabled = mode.find("[always]") != std::string::npos || mode.find("[madvise]") != std::string::npos;
+  return system_enabled && ::prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 0;
+}
+
+// Disables THP for this process while in scope, restoring the previous setting.
+class ThpDisabledScope {
+ public:
+  ThpDisabledScope() : was_disabled_(::prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1) {
+    ok_ = ::prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0;
+  }
+  ~ThpDisabledScope() {
+    if (ok_ && !was_disabled_) ::prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+  }
+  bool ok() const { return ok_; }
+
+ private:
+  const bool was_disabled_;
+  bool ok_ = false;
+};
+
+// True if the /proc/self/smaps mapping holding ptr can use huge pages (THP-eligible or hugetlbfs-backed).
+bool huge_page_capable(const void* ptr) {
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  std::ifstream smaps("/proc/self/smaps");
+  std::string line;
+  bool in_mapping = false;
+  while (std::getline(smaps, line)) {
+    uintptr_t start = 0, end = 0;
+    char dash = 0;
+    std::istringstream header(line);
+    if (header >> std::hex >> start >> dash >> end && dash == '-') {
+      in_mapping = start <= addr && addr < end;
+      continue;
+    }
+    if (!in_mapping) continue;
+    if (line.rfind("THPeligible:", 0) == 0 && line.find('1') != std::string::npos) return true;
+    if (line.rfind("KernelPageSize:", 0) == 0 && line.find(" 4 kB") == std::string::npos) return true;
+  }
+  return false;
+}
+
+constexpr size_t kHugePage = size_t(1) << 21;
+constexpr size_t kLargeThreshold = 2 * kHugePage;
+constexpr size_t kLargeBytes = kLargeThreshold + 12345;  // not a multiple of the huge page size
+
+// A large buffer is a usable, 2 MB-aligned mapping that host_free releases, whatever pages back it.
+void expect_usable_large_buffer(void* large) {
+  ASSERT_NE(large, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(large) % kHugePage, 0u);
+  std::memset(large, 0xAB, kLargeBytes);
+  EXPECT_EQ(static_cast<uint8_t*>(large)[kLargeBytes - 1], 0xAB);
+}
+
+// Without a CUDA driver, buffers at or above the threshold are 2 MB-aligned huge page mappings (an
+// embedding table looked up at random pays a page walk per access on 4 KB pages); smaller ones come from malloc.
+TEST(DriverlessAllocator, LargeHostBuffersUseHugePages) {
+  if (driver_available()) GTEST_SKIP() << "CUDA driver present: host buffers come from cudaMallocHost";
+  DefaultAllocator allocator(kLargeThreshold);
+
+  void* large = nullptr;
+  ASSERT_EQ(cudaSuccess, allocator.host_allocate(&large, kLargeBytes));
+  expect_usable_large_buffer(large);
+  // Reserved huge pages may fail to map; the THP fallback then needs THP usable by this process.
+  if (thp_usable()) {
+    EXPECT_TRUE(huge_page_capable(large));
+  }
+
+  void* small = nullptr;
+  ASSERT_EQ(cudaSuccess, allocator.host_allocate(&small, 4096));
+  ASSERT_NE(small, nullptr);
+  std::memset(small, 0xCD, 4096);
+
+  EXPECT_EQ(cudaSuccess, allocator.host_free(small));
+  EXPECT_EQ(cudaSuccess, allocator.host_free(large));
+}
+
+// With THP disabled for the process, a large buffer falls back to 4 KB pages (unless reserved huge
+// pages map) and stays usable.
+TEST(DriverlessAllocator, LargeHostBuffersWithoutThp) {
+  if (driver_available()) GTEST_SKIP() << "CUDA driver present: host buffers come from cudaMallocHost";
+  ThpDisabledScope no_thp;
+  if (!no_thp.ok()) GTEST_SKIP() << "PR_SET_THP_DISABLE unsupported";
+  DefaultAllocator allocator(kLargeThreshold);
+
+  void* large = nullptr;
+  ASSERT_EQ(cudaSuccess, allocator.host_allocate(&large, kLargeBytes));
+  expect_usable_large_buffer(large);
+  if (get_largest_hugepage_bits(kLargeBytes) == 0) {
+    EXPECT_FALSE(huge_page_capable(large));
+  }
+  EXPECT_EQ(cudaSuccess, allocator.host_free(large));
+}
+
+// Zero-byte requests never map; sizes whose huge page rounding would overflow fail cleanly.
+TEST(DriverlessAllocator, ZeroAndOversizedRequests) {
+  if (driver_available()) GTEST_SKIP() << "CUDA driver present: host buffers come from cudaMallocHost";
+  DefaultAllocator allocator(0);  // every non-empty request takes the huge page path
+
+  void* empty = reinterpret_cast<void*>(0x1);
+  ASSERT_EQ(cudaSuccess, allocator.host_allocate(&empty, 0));
+  EXPECT_EQ(cudaSuccess, allocator.host_free(empty));
+
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  for (const size_t sz : {kMax, kMax - kHugePage + 1, kMax - 2 * kHugePage + 1}) {
+    void* ptr = reinterpret_cast<void*>(0x1);
+    EXPECT_EQ(cudaErrorMemoryAllocation, allocator.host_allocate(&ptr, sz)) << sz;
+    EXPECT_EQ(ptr, nullptr) << sz;
+  }
 }
 
 }  // namespace

@@ -79,9 +79,45 @@ embedding = nve_layers.NVEmbedding(
 
 `disable_threadpool` (HostLayer only, default `False`) runs each lookup on the calling thread instead of handing it to the shared NVE thread pool.
 
+### Offset checking
+
+`NVEmbeddingBag(..., bounds_check_mode=...)` (stored as `config["bounds_check_mode"]`) sets what a
+pooled forward does about a malformed bag `b`, one without `0 <= offsets[b] <= offsets[b + 1] <= len(input)`:
+
+| Mode | Behavior |
+|------|----------|
+| `"none"` (default) | No check. LinearUVM, Hierarchical, HostLayer and rowwise-quantized GPULayer pooling clamp a bad bag (below). **Float16/float32 GPULayer pooling does not clamp: malformed offsets are undefined behavior and can make it read out of bounds.** Use `"warning"` or `"fatal"` if the offsets aren't trusted. |
+| `"warning"` | Check every bag, log the first malformed lookup (once per layer), and pool with the offsets clamped. |
+| `"fatal"` | Check every bag and raise `RuntimeError`, naming the first bad bag. |
+
+Clamping pools bag `b` over `[s, e)` with `s = clamp(offsets[b], 0, N)` and
+`e = clamp(offsets[b + 1], s, N)`, where `N = clamp(offsets[-1], 0, len(input))` is the trailing
+sentinel bounded by the input:
+
+| Malformed bag | Pools |
+|---------------|-------|
+| Decreasing (`offsets[b + 1] < offsets[b]`) | Nothing: zeros for sum and mean, like an empty bag in `torch.nn.EmbeddingBag` |
+| Overlong (`offsets[b + 1] > N`) | The keys up to `N`; mean divides by that count |
+| Negative start | The keys from 0, so it can overlap earlier bags |
+| Start past `N` | Nothing: zeros |
+
+HostLayer pooling also requires `offsets[0] == 0` and `offsets[-1] == len(input)`, and raises otherwise in every mode.
+
+Backward has no clamped recovery: it requires every bag to be well-formed and the offsets to cover the
+input exactly (`offsets[0] == 0`, `offsets[-1] == len(input)`). Under `"warning"` and `"fatal"`, backward checks this and raises `RuntimeError`. Under `"none"` it doesn't check, and malformed offsets are undefined behavior in backward.
+
+On CUDA a check costs a small kernel, an 8-byte copy and a stream synchronization per forward;
+on CPU a loop over the offsets. `"none"` runs nothing. The mode is saved with exports and can be
+changed at load time (see [Load-time layer overrides](#load-time-layer-overrides)).
+
+The check runs in the Python binding, before the lookup reaches the C++ embedding layer. The C++
+layers (and the C API) don't check offsets; they clamp them as in `"none"`, with the same float
+GPULayer exception. C++ callers that want a check can run `nve::OffsetChecker`
+(`include/offset_checker.hpp`) on the offsets and pass the ones it returns to `lookup`.
+
 ## Quantized Storage (Inference)
 
-`data_type` accepts either `torch.float32` / `torch.float16` or one of four rowwise-quantized `nve.DataType_t` storage types. Each stored row holds `embedding_size` 1-byte codes followed by per-row parameters in the precision named by the suffix:
+`data_type` accepts either `torch.float32` / `torch.float16` or a quantized `nve.DataType_t` storage type. Each stored row holds `embedding_size` codes followed by per-row or per-group parameters in the precision named by the suffix:
 
 | `data_type` | Stored row | `row_bytes` | `forward()` dtype | Decoded value |
 |---|---|---|---|---|
@@ -89,6 +125,10 @@ embedding = nve_layers.NVEmbedding(
 | `QInt8RowwiseF16` | int8 codes, fp16 scale | D + 2 | `torch.float16` | `q * scale` |
 | `QUint8RowwiseF32` | uint8 codes, fp32 scale, fp32 offset | D + 8 | `torch.float32` | `q * scale + offset` |
 | `QUint8RowwiseF16` | uint8 codes, fp16 scale, fp16 offset | D + 4 | `torch.float16` | `q * scale + offset` |
+| `QInt4Group32F16` | 4-bit codes, fp16 scale per 32 values | 18 * D / 32 | `torch.float16` | `(q - 7) * scale` |
+| `QInt4Group32F32` | 4-bit codes, fp32 scale per 32 values | 20 * D / 32 | `torch.float32` | `(q - 7) * scale` |
+| `QInt4Group16F16` | 4-bit codes, fp16 scale per 16 values | 10 * D / 16 | `torch.float16` | `(q - 7) * scale` |
+| `QInt4Group16F32` | 4-bit codes, fp32 scale per 16 values | 12 * D / 16 | `torch.float32` | `(q - 7) * scale` |
 
 `QUint8RowwiseF32` / `QUint8RowwiseF16` match FBGEMM's fused 8-bit rowwise layouts (`FloatToFused8BitRowwiseQuantized`, `FloatToFusedNBitRowwiseQuantizedSBHalf(bit_rate=8)`), so such tables can be passed directly.
 
@@ -106,7 +146,7 @@ out = bag(keys, offsets)                            # torch.float16 [num_bags, e
 bag.update(keys, quantize_rowwise(new_values, qtype))
 ```
 
-* All layer types accept quantized storage. Lookups and every pooling mode return decoded rows in the type's float precision; storage, caches and the parameter server keep the compact rows.
+* The rowwise types work with all layer types. The `QInt4Group*` types work only for `NVEmbedding` lookups on GPULayer and LinearUVM, need an `embedding_size` that is a multiple of the group size, and are packed with `nve_dtypes.quantize_int4_group`. Lookups and every pooling mode return decoded rows in the type's float precision; storage, caches and the parameter server keep the compact rows.
 * GPULayer, LinearUVM and Hierarchical (through its GPU cache) need an even `embedding_size`; HostLayer accepts any width.
 * `weight_init`, `update`, `insert`, `config["default_embedding"]`, `NVEParameterServer.insert` and `SimpleInitializer(init_tensor=...)` take raw stored rows: a contiguous uint8/int8 tensor whose last dimension is `layer.row_bytes`. Float tensors are rejected rather than quantized implicitly. `quantize_rowwise` is a convenience; rows from any producer that follows the layout above are accepted. `NVEParameterServer.load_from_file` reads uint8 `.npy` files of raw rows.
 * Export metadata records the storage type by name (e.g. `"quint8_rowwise_f16"`); float layers keep writing `"float32"` / `"float16"`.
@@ -179,8 +219,124 @@ embedding = nve_layers.NVEmbedding(
 **Constraints:**
 - `optimize_for_training=False` is required; HostLayer does not support gradient computation.
 - Both `NVEmbedding` and `NVEmbeddingBag` support `HostLayer`; pooled lookups (`sum`/`mean`, optionally weighted via `per_sample_weights`) run on CPU threads.
-- If providing a custom `storage` memblock, it must be host-accessible: `HostMemBlock`, `ManagedMemBlock`, a `UserMemBlock` wrapping a pinned tensor, or a host-side `LinearMemBlock` (device_id=-1). `NVL` and `MPI` memblocks are rejected.
+- If providing a custom `storage` memblock, it must be host-accessible: `HostMemBlock`, `ManagedMemBlock`, or a `UserMemBlock` wrapping a pinned tensor. `NVL`, `MPI` and device `LinearMemBlock`s are rejected.
 - Keys outside the table return the `default_embedding` config value — zeros unless configured (torch.nn.Embedding raises instead).
+
+## Embedding Collections
+
+`NVEmbeddingBagCollection` and `NVEmbeddingCollection` (in
+[pynve.torch.nve_layer_collections](../python/pynve/torch/nve_layer_collections.py)) group several NVE tables
+and look them up **concurrently in a single op**, modeled on TorchRec's `EmbeddingBagCollection`
+and `EmbeddingCollection`. Under eager mode, `torch.export` or AOTInductor, each table runs on
+its own private CUDA stream (forked from and joined back to the caller's stream), so independent
+tables overlap instead of serializing as separate per-layer ops would. Tables that wait on the host
+(LinearUVM, Hierarchical, HostLayer, or any table with offset checking) run on NVE's default
+thread pool, the same pool the tables use for their own host work; GPULayer tables only enqueue
+device work and are launched from the calling thread.
+
+Each table is described by a config whose storage fields mirror the `NVEmbedding` constructor
+(`data_type`, `layer_type`, `gpu_cache_size`, `host_cache_size`, `storage`, `weight_init`,
+`config`):
+
+```python
+from pynve.torch.nve_layer_collections import (NVEmbeddingBagCollection, NVEmbeddingBagConfig,
+                                        NVEmbeddingCollection, NVEmbeddingConfig)
+from pynve.torch.nve_layers import LayerType
+
+ebc = NVEmbeddingBagCollection(
+    tables=[
+        NVEmbeddingBagConfig(name="user", num_embeddings=10_000_000, embedding_dim=64,
+                             feature_names=["user_id", "friend_ids"],
+                             layer_type=LayerType.LinearUVM, gpu_cache_size=256 << 20,
+                             pooling="sum"),
+        NVEmbeddingBagConfig(name="item", num_embeddings=100_000, embedding_dim=32,
+                             layer_type=LayerType.GPULayer, pooling="mean"),
+    ],
+    device="cuda:0",
+)
+```
+
+| Config field | Meaning |
+| --- | --- |
+| `name` | Table name; unique within the collection |
+| `num_embeddings`, `embedding_dim` | Table shape |
+| `feature_names` | Features looked up in this table (default `[name]`); a feature belongs to one table only |
+| `pooling` (bag configs only) | Default pooling, `"sum"` or `"mean"` |
+| `bounds_check_mode` (bag configs only) | The table's offset check, as `NVEmbeddingBag`'s (default `"none"`) |
+| others | As the matching `NVEmbedding` argument |
+
+Collection arguments: `tables`, `device` (`"cuda[:i]"` or `"cpu"`; every table lives there),
+`is_weighted` (bag collection only), `optimize_for_training` (must be
+`False`), `id`, and `config`, a dict of how the tables run (exported with the collection):
+
+| Collection config | Meaning |
+| --- | --- |
+| `serialize` | `True` runs the tables one after another on the calling thread instead of on NVE's thread pool; device work still overlaps on the private streams. Default `False` |
+
+All tables must share one output dtype. Tables are available as `collection.embeddings[name]`.
+
+### Inputs
+
+Inputs are flat and **feature-major**, the layout of a TorchRec `KeyedJaggedTensor`'s
+`values()` / `offsets()`. Features are ordered as `collection.feature_names` (tables in
+declaration order, then each table's `feature_names`). With `F` features and batch size `B`:
+
+- `values`: int64 `[N]`, all keys of feature 0, then feature 1, ...
+- `offsets`: int64 `[F * B + 1]` CSR offsets into `values`, also feature-major, with the trailing
+  sentinel `N`. Bag `b` of feature `f` is `values[offsets[f*B + b] : offsets[f*B + b + 1]]`.
+
+Both must be contiguous and on the collection's device.
+
+### NVEmbeddingBagCollection
+
+```python
+out = ebc(values, offsets)                                   # [B, ebc.total_dim]
+out = ebc(values, offsets, pooling="mean")                   # override every table for this call
+out = ebc(values, offsets, pooling={"item": "sum"})          # override some tables
+out = wbc(values, offsets, per_sample_weights=weights)       # is_weighted=True collections
+```
+
+The output is one `[B, total_dim]` tensor; feature `f` occupies columns
+`offset_per_key[f] : offset_per_key[f + 1]`, which is the column layout of a TorchRec
+`KeyedTensor` (`length_per_key` holds each feature's width). `per_sample_weights` (float32 or
+float16, one per key) is required if and only if the collection was built with `is_weighted=True`.
+
+#### Offset checking
+
+The feature boundaries (`offsets[f*B]`) are always checked. Each table then checks the bags of
+its features with its own `bounds_check_mode` (set per table in `NVEmbeddingBagConfig`, see
+[Offset checking](#offset-checking)), against the feature's keys. An error names the feature and
+the bag within it, e.g. `feature 0: malformed offsets: bag 1 spans ...`.
+
+### NVEmbeddingCollection
+
+```python
+ec = NVEmbeddingCollection(tables=[NVEmbeddingConfig(name="t0", num_embeddings=1000,
+                                                     embedding_dim=16)], device="cuda")
+outs = ec(values, offsets)    # list, one [N_f, length_per_key[f]] tensor per feature
+```
+
+Only the feature boundaries `offsets[f * B]` are used; each feature's keys are looked up
+unpooled.
+
+### Notes
+
+- Collections are **inference-only**.
+- A failure in one table does not abort the others: every table finishes, then the op raises.
+  If several tables fail, each error is logged and the raised error lists them all.
+- `.to()` does not move a collection, as with `NVEmbedding`.
+- When exporting with dynamic shapes, give `offsets` its **own** `Dim` rather than one derived
+  from `values` or the batch size (e.g. `F * batch + 1`): AOTInductor inverts derived dims in
+  floating point and can get the batch size wrong by one. The op checks
+  `offsets.size(0) == F * B + 1` at run time.
+
+  ```python
+  dynamic_shapes = {
+      "values": {0: torch.export.Dim("num_values", min=2, max=1 << 20)},
+      "offsets": {0: torch.export.Dim("num_offsets", min=2 * F + 1, max=1 << 20)},
+  }
+  export_aot(model, (values, offsets), "save_dir/", dynamic_shapes=dynamic_shapes)
+  ```
 
 ## Multi Device
 NV Embedding Cache takes PyTorch's approach to multi-device usage. Users should specify the device where the layer resides. Users should ensure all input tensors are on the same device as the layer (or accessible from the layer's device) when calling forward.
@@ -216,7 +372,8 @@ This uses the legacy Python API path. Embedding lookups and training work normal
 ## Torch Binding and AOT Export
 
 The torch binding exposes NVEmbedding / NVEmbeddingBag as registered PyTorch custom ops
-(`torch.ops.nve_ops.embedding_lookup` and `embedding_lookup_with_pooling`). This lets a model
+(`torch.ops.nve_ops.embedding_lookup` and `embedding_lookup_with_pooling`; collections use
+`collection_lookup` and `collection_lookup_pooled`). This lets a model
 containing NVE layers be captured with [`torch.export`](https://pytorch.org/docs/stable/export.html)
 and compiled with [AOTInductor](https://pytorch.org/docs/stable/torch.compiler_aot_inductor.html)
 for use in a C++ (or Python) inference pipeline.
@@ -273,12 +430,17 @@ auto outputs = loader->run({keys});
 loader.reset();  // before dir releases its marker tensors
 ```
 
+`LayerDirectory` also rebuilds any embedding collections from `metadata.json` and binds their
+markers; `dir.collections()` lists them. A collection model takes `(values, offsets)` as inputs
+rather than keys: `loader->run({values, offsets})` (see `nve_inference --collection`).
+
 ### Load-time layer overrides
 
 Pass `LayerConfigOverrides` to tune layers without changing the export. Patches support
 `gpu_cache_size`, `host_cache_size`, `optimize_for_training`, and individual fields inside
 `config` (`logging_interval`, `kernel_mode`, `kernel_mode_value_1`, `kernel_mode_value_2`,
-`max_modify_size`, `default_row_index`, `default_embedding`, and `disable_threadpool`).
+`max_modify_size`, `default_row_index`, `default_embedding`, `disable_threadpool`, and
+`bounds_check_mode`).
 
 Precedence is **exported settings → defaults → per-layer patch**. Per-layer keys must match
 the exported `module_path` exactly; `""` addresses a root embedding. Unspecified fields are
@@ -286,7 +448,7 @@ preserved, nested `config` fields merge individually, and arrays replace whole v
 Explicit `0`, `false`, and empty arrays are preserved; normal layer validation still applies.
 Unknown paths, unsupported knobs, wrong types, and null values are rejected before resources
 are created. Shape, dtype, layer identity/type, and storage references cannot be overridden.
-Both legacy v1 and v2 exports support overrides.
+Legacy exports are also supported.
 
 Each patch is validated against its target layer type. Defaults must be supported by
 every exported layer; use per-layer patches for knobs that apply only to some layers.
@@ -297,6 +459,7 @@ Unsupported knobs are rejected even when their value is `0`, `false`, or an empt
 | `gpu_cache_size` | LinearUVM, Hierarchical |
 | `host_cache_size` | Hierarchical |
 | `optimize_for_training`, `config.logging_interval` | All (HostLayer remains inference-only) |
+| `config.bounds_check_mode` | All |
 | `config.kernel_mode`, `config.kernel_mode_value_1`, `config.kernel_mode_value_2` | LinearUVM |
 | `config.max_modify_size` | LinearUVM, Hierarchical |
 | `config.default_row_index` | LinearUVM, GPULayer |
@@ -345,12 +508,12 @@ set it in a per-layer patch to choose which host layers bypass the thread pool.
 
 Several layers can share one backing store (an `NVLMemBlock`/`MemBlock` or a remote PS) —
 each layer is just a cache interface onto it. To preserve this across export/load, `metadata.json`
-(schema v2) normalizes storage into a top-level `resources` section; layers reference it by key
+normalizes storage into a top-level `resources` section; layers reference it by key
 rather than inlining a copy:
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "resources": {
     "remote_ps": { "ps-<id>": { "...export_config()..." } },
     "memblocks": { "mb-<id>": { "type": "NVL", "row_elements": 128, "num_rows": 1000000, "dtype": "float32" } }
@@ -358,6 +521,10 @@ rather than inlining a copy:
   "layers": [
     { "id": 0, "module_path": "emb_a", "layer_type": "Hierarchical", "storage_ref": "ps-<id>", "config": { ... }, ... },
     { "id": 1, "module_path": "emb_b", "layer_type": "Hierarchical", "storage_ref": "ps-<id>", "config": { ... }, ... }
+  ],
+  "collections": [
+    { "id": 2, "module_path": "sparse.ebc", "is_bag": true, "is_weighted": false,
+      "tables": [ { "name": "user", "module_path": "sparse.ebc.embeddings.user", "feature_names": ["user_id"] } ] }
   ]
 }
 ```

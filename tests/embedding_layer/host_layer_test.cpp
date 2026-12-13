@@ -271,6 +271,100 @@ void test_lookup_gpu_input(HostLayerTest<KeyType>* t) {
   EXPECT_EQ(cudaStreamDestroy(stream.release()), cudaSuccess);
 }
 
+// Device output that is a column slice of a wider tensor: rows of `row_bytes` at `stride` starting
+// at byte `col_off`, followed by a guard region. Everything outside the slice must stay untouched.
+class StridedDeviceOutput {
+ public:
+  static constexpr uint8_t kSentinel = 0xAB;
+
+  StridedDeviceOutput(size_t num_rows, size_t row_bytes, size_t col_off, size_t stride,
+                      size_t guard_bytes)
+      : num_rows_(num_rows), row_bytes_(row_bytes), col_off_(col_off), stride_(stride),
+        total_bytes_(num_rows * stride + guard_bytes) {
+    void* raw = nullptr;
+    NVE_CHECK_(cudaMalloc(&raw, total_bytes_));
+    buf_.reset(raw);
+    NVE_CHECK_(cudaMemset(buf_.get(), kSentinel, total_bytes_));
+  }
+
+  void* output() const { return static_cast<uint8_t*>(buf_.get()) + col_off_; }
+  int64_t stride() const { return static_cast<int64_t>(stride_); }
+
+  // Returns the slice rows as floats and expects every other byte to still hold the sentinel.
+  std::vector<float> read_and_check_untouched(cudaStream_t stream) const {
+    std::vector<uint8_t> host(total_bytes_);
+    NVE_CHECK_(cudaMemcpyAsync(host.data(), buf_.get(), total_bytes_, cudaMemcpyDeviceToHost,
+                               stream));
+    NVE_CHECK_(cudaStreamSynchronize(stream));
+    std::vector<float> rows(num_rows_ * row_bytes_ / sizeof(float));
+    for (size_t b = 0; b < total_bytes_; b++) {
+      const size_t row = b / stride_;
+      const size_t in_row = b % stride_;
+      if (row < num_rows_ && in_row >= col_off_ && in_row < col_off_ + row_bytes_) {
+        reinterpret_cast<uint8_t*>(rows.data())[row * row_bytes_ + in_row - col_off_] = host[b];
+      } else {
+        EXPECT_EQ(host[b], kSentinel) << "byte " << b << " outside the output slice was written";
+      }
+    }
+    return rows;
+  }
+
+ private:
+  size_t num_rows_, row_bytes_, col_off_, stride_, total_bytes_;
+  DevicePtr<void> buf_;
+};
+
+// Plain lookup into a strided device output must write only each row's bytes.
+template <typename KeyType>
+void test_lookup_gpu_strided_output(HostLayerTest<KeyType>* t) {
+  const auto& params = t->GetParam();
+  const auto keys = nve_test::make_keys<KeyType>({0, 5, 1337});
+  const size_t row_bytes = static_cast<size_t>(params.row_size_bytes);
+  StridedDeviceOutput out(keys.size(), row_bytes, /*col_off=*/row_bytes, /*stride=*/2 * row_bytes,
+                          /*guard_bytes=*/row_bytes);
+
+  t->layer_->lookup(t->ctx_, static_cast<int64_t>(keys.size()), keys.data(), out.output(),
+                    out.stride(), /*hitmask=*/nullptr, /*pool_params=*/nullptr,
+                    /*hitrates=*/nullptr);
+
+  const auto rows = out.read_and_check_untouched(t->ctx_->get_lookup_stream());
+  for (size_t k = 0; k < keys.size(); k++) {
+    const auto expected = t->read_backing_row(keys[k]);
+    for (size_t i = 0; i < expected.size(); i++) {
+      EXPECT_FLOAT_EQ(rows[k * t->data_elements() + i], expected[i]) << "key " << k << " elem " << i;
+    }
+  }
+}
+
+// Pooled lookup into a strided device output must write only each bag's bytes.
+template <typename KeyType>
+void test_pooling_gpu_strided_output(HostLayerTest<KeyType>* t) {
+  const auto& params = t->GetParam();
+  const auto keys = nve_test::make_keys<KeyType>({0, 1, 2, 5, 42, 1337});
+  const auto bag_offsets = nve_test::make_keys<KeyType>({0, 3, 6});
+  const size_t num_bags = 2;
+  const size_t row_bytes = static_cast<size_t>(params.row_size_bytes);
+
+  EmbeddingLayerBase::PoolingParams pp;
+  pp.pooling_type = PoolingType_t::Sum;
+  pp.sparse_type = SparseType_t::Fixed;
+  pp.output_type = params.value_dtype;
+  pp.fixed_hotness = 3;
+
+  StridedDeviceOutput out(num_bags, row_bytes, /*col_off=*/row_bytes, /*stride=*/2 * row_bytes,
+                          /*guard_bytes=*/row_bytes);
+  t->layer_->lookup(t->ctx_, static_cast<int64_t>(keys.size()), keys.data(), out.output(),
+                    out.stride(), /*hitmask=*/nullptr, &pp, /*hitrates=*/nullptr);
+
+  const auto rows = out.read_and_check_untouched(t->ctx_->get_lookup_stream());
+  const auto expected = nve_test::reference_pool(t->h_table_, t->data_elements(), keys,
+                                                 bag_offsets, PoolingType_t::Sum, {});
+  ASSERT_EQ(rows.size(), expected.size());
+  for (size_t i = 0; i < rows.size(); i++) {
+    EXPECT_FLOAT_EQ(rows[i], expected[i]) << "elem " << i;
+  }
+}
+
 // A layer configured with a default_embedding but called without a caller-
 // supplied hitmask must allocate one internally rather than failing. (Every
 // requested key is in range, so the default fill itself is a no-op, but the
@@ -457,6 +551,40 @@ void test_lookup_empty(HostLayerTest<KeyType>* t) {
                     /*hitmask=*/nullptr, &pp, /*hitrates=*/nullptr);
   for (size_t i = 0; i < out.size(); i++) {
     ASSERT_EQ(out[i], 0) << "byte " << i;
+  }
+}
+
+// Empty CSR bags into a strided output: only each bag's bytes are zeroed, on host and device.
+template <typename KeyType>
+void test_lookup_empty_strided_output(HostLayerTest<KeyType>* t) {
+  const auto& params = t->GetParam();
+  const size_t row_bytes = static_cast<size_t>(params.row_size_bytes);
+  const size_t stride = 2 * row_bytes;
+  const auto offsets = nve_test::make_keys<KeyType>({0, 0, 0});
+  const size_t num_bags = 2;
+  EmbeddingLayerBase::PoolingParams pp;
+  pp.pooling_type = PoolingType_t::Sum;
+  pp.sparse_type = SparseType_t::CSR;
+  pp.output_type = params.value_dtype;
+  pp.csr_offsets = offsets.data();
+  pp.num_csr_offsets = static_cast<int64_t>(offsets.size());
+
+  // Host output: bag rows sit in the second half of each stride.
+  std::vector<uint8_t> host_out(num_bags * stride, StridedDeviceOutput::kSentinel);
+  t->layer_->lookup(t->ctx_, 0, /*keys=*/nullptr, host_out.data() + row_bytes,
+                    static_cast<int64_t>(stride), /*hitmask=*/nullptr, &pp, /*hitrates=*/nullptr);
+  for (size_t b = 0; b < host_out.size(); b++) {
+    const bool in_bag = (b % stride) >= row_bytes;
+    ASSERT_EQ(host_out[b], in_bag ? 0 : StridedDeviceOutput::kSentinel) << "host byte " << b;
+  }
+
+  // Device output, staged through host scratch and copied back.
+  StridedDeviceOutput dev_out(num_bags, row_bytes, /*col_off=*/row_bytes, stride,
+                              /*guard_bytes=*/row_bytes);
+  t->layer_->lookup(t->ctx_, 0, /*keys=*/nullptr, dev_out.output(), dev_out.stride(),
+                    /*hitmask=*/nullptr, &pp, /*hitrates=*/nullptr);
+  for (const float v : dev_out.read_and_check_untouched(t->ctx_->get_lookup_stream())) {
+    ASSERT_EQ(v, 0.0f);
   }
 }
 
@@ -1175,12 +1303,15 @@ HOST_LAYER_TEST(lookup_hitmask_multiple_of_64, test_lookup_hitmask_multiple_of_6
 HOST_LAYER_TEST(update_then_lookup, test_update_then_lookup)
 HOST_LAYER_TEST(accumulate, test_accumulate)
 HOST_LAYER_TEST(lookup_gpu_input, test_lookup_gpu_input)
+HOST_LAYER_TEST(lookup_gpu_strided_output, test_lookup_gpu_strided_output)
+HOST_LAYER_TEST(pooling_gpu_strided_output, test_pooling_gpu_strided_output)
 HOST_LAYER_TEST(default_embedding_no_hitmask, test_default_embedding_no_hitmask)
 HOST_LAYER_TEST(noop_modifications, test_noop_modifications)
 HOST_LAYER_TEST(table_id_contract, test_table_id_contract)
 HOST_LAYER_TEST(pooling_fixed, test_pooling_fixed)
 HOST_LAYER_TEST(pooling_csr, test_pooling_csr)
 HOST_LAYER_TEST(lookup_empty, test_lookup_empty)
+HOST_LAYER_TEST(lookup_empty_strided_output, test_lookup_empty_strided_output)
 HOST_LAYER_TEST(pooling_fp16_output, test_pooling_fp16_output)
 HOST_LAYER_TEST(pooling_output_stride_too_small, test_pooling_output_stride_too_small)
 
@@ -1294,6 +1425,65 @@ TEST(HostLayerConfigTest, rejects_non_positive_task_size_threshold) {
   lcfg.layer_name = "host_layer_bad_threshold";
   lcfg.task_size_threshold = 0;
   EXPECT_THROW(std::make_shared<HostEmbeddingLayer<int64_t>>(lcfg, table), std::exception);
+}
+
+// Non-pooled lookups and the LinearHostTable ops move a full row per key at the given stride, so a
+// stride below the row size must be rejected rather than run past the caller's buffer.
+template <typename KeyType>
+static std::shared_ptr<LinearHostTable<KeyType>> make_stride_test_table(std::vector<uint8_t>& storage,
+                                                                         int64_t row_size, int64_t num_rows) {
+  storage.assign(static_cast<size_t>(row_size * num_rows), 0xAB);
+  LinearHostTableConfig cfg;
+  cfg.key_size = sizeof(KeyType);
+  cfg.value_dtype = DataType_t::Float32;
+  cfg.max_value_size = row_size;
+  cfg.num_rows = num_rows;
+  cfg.emb_table = storage.data();
+  return std::make_shared<LinearHostTable<KeyType>>(cfg);
+}
+
+TEST(HostLayerStride, LookupRejectsStrideBelowRowSize) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 512;
+  constexpr int64_t stride = 256;
+  std::vector<uint8_t> storage;
+  auto table = make_stride_test_table<KeyType>(storage, row_size, 8);
+  typename HostEmbeddingLayer<KeyType>::Config lcfg;
+  lcfg.layer_name = "host_layer_stride";
+  auto layer = std::make_shared<HostEmbeddingLayer<KeyType>>(lcfg, table);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<KeyType> keys{0, 1, 2, 3};
+  const int64_t n = static_cast<int64_t>(keys.size());
+  // The caller's output (n * stride bytes) is followed by a guard region that must stay untouched.
+  std::vector<uint8_t> out(static_cast<size_t>(n * stride + row_size), 0);
+  EXPECT_THROW(layer->lookup(ctx, n, keys.data(), out.data(), stride, nullptr /*hitmask*/,
+                             nullptr /*pool_params*/, nullptr /*hitrates*/),
+               nve::Exception);
+  for (size_t i = static_cast<size_t>(n * stride); i < out.size(); ++i) {
+    ASSERT_EQ(out[i], 0) << "byte " << i - static_cast<size_t>(n * stride) << " past the output was written";
+  }
+}
+
+TEST(HostLayerStride, LinearHostTableRejectsStrideBelowRowSize) {
+  using KeyType = int64_t;
+  constexpr int64_t row_size = 512;
+  constexpr int64_t stride = 256;
+  std::vector<uint8_t> storage;
+  auto table = make_stride_test_table<KeyType>(storage, row_size, 8);
+  auto ctx = table->create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<KeyType> keys{0, 1, 2, 3};
+  const int64_t n = static_cast<int64_t>(keys.size());
+  // Sized for full rows so the unchecked ops stay in bounds of this test's memory.
+  std::vector<uint8_t> values(static_cast<size_t>(n * row_size), 0);
+  auto keys_bw = std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys.data(), keys.size() * sizeof(KeyType));
+  auto out_bw = std::make_shared<BufferWrapper<void>>(ctx, "values", values.data(), values.size());
+  auto in_bw = std::make_shared<BufferWrapper<const void>>(ctx, "updates", values.data(), values.size());
+  EXPECT_THROW(table->find(ctx, n, keys_bw, nullptr, stride, out_bw, nullptr), nve::Exception);
+  EXPECT_THROW(table->update(ctx, n, keys_bw, stride, row_size, in_bw), nve::Exception);
+  EXPECT_THROW(table->update_accumulate(ctx, n, keys_bw, stride, row_size, in_bw, DataType_t::Float32),
+               nve::Exception);
 }
 
 }  // namespace nve

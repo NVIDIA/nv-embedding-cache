@@ -102,7 +102,7 @@ No Python or pybind11 is required at C++ runtime. The C++ program links against 
 
 ### Architecture
 
-The custom op `nve_ops::embedding_lookup` is registered in the C10 dispatcher via `STABLE_TORCH_LIBRARY` (LibTorch Stable ABI) in `libnve-torch-ops.so`. When the AOT model calls this op at runtime, it uses the per-layer marker tensor pointer to find the layer in the `NVELayerRegistry` singleton and calls the appropriate NVE layer lookup.
+The custom op `nve_ops::embedding_lookup` and `nve_ops::collection_lookup` are registered in the C10 dispatcher via `STABLE_TORCH_LIBRARY` (LibTorch Stable ABI) in `libnve-torch-ops.so`. When the AOT model calls this op at runtime, it uses the per-layer marker tensor pointer to find the layer in the `NVELayerRegistry` singleton and calls the appropriate NVE layer lookup.
 
 ```
 AOT Model → C10 Dispatcher → nve_ops::embedding_lookup → NVELayerRegistry → LinearUVMEmbedding::lookup()

@@ -40,23 +40,18 @@ NVE_CUDA_CALLABLE inline uint32_t embed_cache_hash_set_idx(KeyT key, SizeT num_s
     return static_cast<uint32_t>(static_cast<UKeyT>(key) % num_sets);
 }
 
-// Inverse of the hash for the tag bits. Casting through unsigned keeps it in
-// lockstep with embed_cache_hash_set_idx so construct_key/construct_tag/hash
-// round-trip for any in-range key.
+// Helper function return fingerprint of the key
 template<typename TagT, typename KeyT, typename SizeT>
-NVE_CUDA_CALLABLE inline TagT embed_cache_construct_tag(KeyT key, SizeT num_sets)
+NVE_CUDA_CALLABLE inline TagT embed_cache_construct_tag(KeyT key, SizeT /*num_sets*/)
 {
-    using UKeyT = typename std::make_unsigned<KeyT>::type;
-    return static_cast<TagT>(static_cast<UKeyT>(key) / num_sets);
+    return static_cast<TagT>(key);
 }
 
-// Reconstructs a key from a stored tag and a set index. KeyT must be specified
-// explicitly because it can't be deduced from the argument types.
+// Helper function construct a key from the fingerprint
 template<typename KeyT, typename TagT, typename SetT, typename SizeT>
-NVE_CUDA_CALLABLE inline KeyT embed_cache_construct_key(TagT tag, SetT set_idx, SizeT num_sets)
+NVE_CUDA_CALLABLE inline KeyT embed_cache_construct_key(TagT tag, SetT /*set_idx*/, SizeT /*num_sets*/)
 {
-    using UKeyT = typename std::make_unsigned<KeyT>::type;
-    return static_cast<KeyT>(static_cast<UKeyT>(tag) * num_sets + set_idx);
+    return static_cast<KeyT>(tag);
 }
 
 }  // namespace nve

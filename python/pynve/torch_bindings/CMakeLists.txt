@@ -27,6 +27,8 @@ endif()
 # never touches libtorch_cuda.
 set(nve_torch_ops_src
     nve_registry.cu
+    nve_collection.cu
+    nve_collection_ops.cpp
     torch_binding.cpp
     nve_torch_ops_cpu.cpp
 )

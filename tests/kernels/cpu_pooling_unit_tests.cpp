@@ -250,7 +250,7 @@ class CpuPoolingTest : public ::testing::TestWithParam<PoolingTestParams> {
         thread_pool_, p.num_bags, p.row_elements,
         gathered.data(), in_stride,
         got_out.data(), out_stride,
-        p.sparse_type, p.avg_hotness, offsets_ptr,
+        p.sparse_type, p.avg_hotness, offsets_ptr, total_keys,
         p.pooling_type,
         weights_ptr, p.weight_type, p.in_type, p.out_type,
         p.num_workers);
@@ -358,7 +358,7 @@ class CpuPoolingEdgeTest : public ::testing::Test {
     cpu_kernel_pooling_dispatch(
         thread_pool_, num_bags, row_elements,
         gathered.data(), in_stride, got_out.data(), out_stride,
-        sparse_type, fixed_hotness, offsets_ptr,
+        sparse_type, fixed_hotness, offsets_ptr, total_keys,
         pooling_type, weights, weight_type, in_type, out_type,
         /*num_workers=*/4);
 
@@ -400,7 +400,7 @@ TEST_F(CpuPoolingEdgeTest, AllEmptyBags) {
       thread_pool_, num_bags, row_elements,
       &dummy, input_row_stride(in_type, row_elements), got_out.data(),
       output_row_stride(out_type, row_elements),
-      SparseType_t::CSR, 0, offsets.data(),
+      SparseType_t::CSR, 0, offsets.data(), /*num_keys=*/0,
       PoolingType_t::Sum, nullptr, DataType_t::Float32,
       in_type, out_type, /*num_workers=*/1);
 
@@ -495,6 +495,43 @@ TEST_F(CpuPoolingEdgeTest, Int32EmptyBagsCsr) {
                  PoolingType_t::Sum, gathered, nullptr, DataType_t::Float32, 1e-5f);
 }
 
+// The kernel bounds CSR offsets by num_keys itself, so an overlong last offset (no sentinel check in
+// front) never reads past the gathered rows: pooling truncates the bag, concatenate the row count.
+TEST_F(CpuPoolingEdgeTest, CsrOffsetsBoundedByNumKeys) {
+  const int64_t row_elements = 4;
+  const int64_t num_keys = 3;
+  const int64_t stride = row_elements * static_cast<int64_t>(sizeof(float));
+  std::vector<float> rows(static_cast<size_t>(num_keys * row_elements));
+  for (int64_t k = 0; k < num_keys; k++) {
+    std::fill_n(rows.begin() + k * row_elements, row_elements, static_cast<float>(k + 1));
+  }
+  const auto* input = reinterpret_cast<const int8_t*>(rows.data());
+  const int64_t offsets[3] = {0, 2, 100};  // bag 1 runs past the 3 keys
+
+  std::vector<float> pooled(static_cast<size_t>(2 * row_elements), -1.f);
+  cpu_kernel_pooling_dispatch(thread_pool_, 2, row_elements, input, stride,
+                              reinterpret_cast<int8_t*>(pooled.data()), stride, SparseType_t::CSR,
+                              0, offsets, num_keys, PoolingType_t::Sum, nullptr,
+                              DataType_t::Float32, DataType_t::Float32, DataType_t::Float32,
+                              /*num_workers=*/2);
+  for (int64_t e = 0; e < row_elements; e++) {
+    EXPECT_EQ(pooled[static_cast<size_t>(e)], 1.f + 2.f);
+    EXPECT_EQ(pooled[static_cast<size_t>(row_elements + e)], 3.f);
+  }
+
+  // Concatenate copies min(offsets[num_bags], num_keys) rows; the row past them stays untouched.
+  std::vector<float> concat(static_cast<size_t>((num_keys + 1) * row_elements), -1.f);
+  cpu_kernel_pooling_dispatch(thread_pool_, 2, row_elements, input, stride,
+                              reinterpret_cast<int8_t*>(concat.data()), stride, SparseType_t::CSR,
+                              0, offsets, num_keys, PoolingType_t::Concatenate, nullptr,
+                              DataType_t::Float32, DataType_t::Float32, DataType_t::Float32,
+                              /*num_workers=*/2);
+  for (int64_t k = 0; k <= num_keys; k++) {
+    const float expected = k < num_keys ? static_cast<float>(k + 1) : -1.f;
+    EXPECT_EQ(concat[static_cast<size_t>(k * row_elements)], expected) << "row " << k;
+  }
+}
+
 // Invalid out_type throws.
 TEST_F(CpuPoolingEdgeTest, InvalidOutTypeThrows) {
   const int64_t row_elements = 4;
@@ -506,7 +543,7 @@ TEST_F(CpuPoolingEdgeTest, InvalidOutTypeThrows) {
           thread_pool_, 1, row_elements,
           in_buf.data(), row_elements * static_cast<int64_t>(sizeof(float)),
           out_buf.data(), row_elements * static_cast<int64_t>(sizeof(float)),
-          SparseType_t::CSR, 0, offsets,
+          SparseType_t::CSR, 0, offsets, /*num_keys=*/1,
           PoolingType_t::Sum, nullptr, DataType_t::Float32,
           DataType_t::Float32,
           DataType_t::QInt8RowwiseF32,  // invalid out_type
@@ -525,7 +562,7 @@ TEST_F(CpuPoolingEdgeTest, InvalidInTypeThrows) {
           thread_pool_, 1, row_elements,
           in_buf.data(), row_elements * static_cast<int64_t>(sizeof(float)),
           out_buf.data(), row_elements * static_cast<int64_t>(sizeof(float)),
-          SparseType_t::CSR, 0, offsets,
+          SparseType_t::CSR, 0, offsets, /*num_keys=*/1,
           PoolingType_t::Sum, nullptr, DataType_t::Float32,
           DataType_t::Unknown,  // invalid in_type
           DataType_t::Float32,

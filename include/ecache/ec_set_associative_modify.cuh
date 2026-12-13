@@ -544,6 +544,10 @@ __global__ void SetUpdateDataKernel(
 
         for (int w = 0; w < NUM_WAYS; w++) {
             TagType tag = set_ways_ptr[w];
+            // Empty ways hold the sentinel; the sentinel key must not match them.
+            if (tag == sentinel_key) {
+                continue;
+            }
             KeyType key_in_cache = embed_cache_construct_key<KeyType>(tag, set, num_sets);
             if (key_in_cache == key) {
                 uint32_t curr_num_replace_entries = atomicAdd(num_replace_entries_to_update, 1);
@@ -554,8 +558,9 @@ __global__ void SetUpdateDataKernel(
                         entries[curr_num_replace_entries].dst = nullptr;
                         entries[curr_num_replace_entries].tag = sentinel_key;
                     } else {
-                        int8_t* dst_ptr = cache_ptr + ( set * NUM_WAYS + w ) * embed_width_in_bytes;
-                        entries[curr_num_replace_entries].src = values + keyID * value_stride;
+                        const uint64_t dst_offset = (static_cast<uint64_t>(set) * NUM_WAYS + w) * embed_width_in_bytes;
+                        int8_t* dst_ptr = cache_ptr + dst_offset;
+                        entries[curr_num_replace_entries].src = values + static_cast<uint64_t>(keyID) * value_stride;
                         entries[curr_num_replace_entries].dst = dst_ptr;
                         entries[curr_num_replace_entries].tag = embed_cache_construct_tag<TagType>(key, num_sets);
                     }

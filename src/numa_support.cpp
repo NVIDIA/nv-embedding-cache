@@ -172,7 +172,7 @@ int64_t cpu_socket_num_numa_nodes(int64_t socket_idx) {
   loc.type = HWLOC_LOCATION_TYPE_OBJECT;
   loc.location.object = obj;
 
-  uint32_t n;
+  uint32_t n{};  // with no output array, hwloc requires *nr == 0
   NVE_CHECK_HWLOC_(hwloc_get_local_numanode_objs(topo.get(), &loc, &n, nullptr, numa_locality) ==
                    0);
   return static_cast<int64_t>(n);

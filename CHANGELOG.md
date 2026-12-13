@@ -4,6 +4,50 @@ Releases will be listed below, latest at the top.
 
 Releases are named/tagged in the format of `vYY.MM[.P]` e.g. `v26.02.3` means release of February 2026 with patch 3.
 
+## NV Embedding Cache 26.12
+### New Features
+- Added `NVEmbeddingBagCollection` and `NVEmbeddingCollection` for concurrent inference lookups across multiple tables in one op, using TorchRec-style feature-major `(values, offsets)` inputs. [Embedding collections](docs/python_api.md#embedding-collections)
+- Added pooled offset checking to `NVEmbeddingBag` and per-table `NVEmbeddingBagConfig`. Set `bounds_check_mode` to `none` (default), `warning` (log and clamp in forward), or `fatal` (raise). [Offset checking](docs/python_api.md#offset-checking)
+- `NVEmbeddingBag.forward()` accepts `mode_override` to select `sum`, `mean`, or `concat` for one call. For `concat`, omit `offsets` and `per_sample_weights` or pass `None`. `sum` and `mean` still require `offsets`.
+- Added group-wise INT4 quantization for `NVEmbedding` inference on `GPULayer` and `LinearUVM` (16/32-value groups, FP16/FP32 scales and outputs; no pooling). [Quantized storage](docs/python_api.md#quantized-storage-inference)
+### Improvements
+- Without a CUDA driver, large host allocations use reserved huge pages when available and otherwise request transparent huge pages.
+- With a CUDA driver, failed huge-page mappings or registrations fall back to `cudaMallocHost`.
+- Exports preserve host placement for host `LinearMemBlock`s and record detectable `UserMemBlock` placement. If pointer placement is unknown, exports infer it from the sharing layers. Loaders select GPU IDs at load time.
+- `TensorFileFormat` saves and loads device tensors through a host buffer of at most 64 MiB.
+- `NVEmbedding` with `LayerType.GPULayer` uses the supplied storage memblock directly, avoiding a second dense allocation.
+- Upgraded cuEmbed to v0.2.0 (update git submodules in existing clones).
+### Bug Fixes
+- Fixed false GPU cache hits for valid keys whose tags collided with the empty-slot sentinel. Erasing the reserved sentinel key now skips empty slots.
+- Fixed 32-bit offset overflows in GPU cache modification, update/accumulate, scatter, and pooled find-and-combine kernels.
+- GPU cache, scatter, and update kernels account for row strides when selecting copy widths. `SortGather` and `PipelineGather` honor padded output strides.
+- Host layer lookups preserve data between rows of strided device outputs, including pooled and empty-bag outputs.
+- `GPUEmbeddingLayer` creates its modify stream and event on the layer's CUDA device.
+- `GPUEmbeddingLayer` accepts zero-key lookups with null key and output buffers when there are no output rows, and zero-fills empty CSR bags.
+- `GPUEmbeddingLayer` ignores weights and their dtype for unweighted `Sum` and `Mean` pooling.
+- Hierarchical and LinearUVM layers serialize explicit inserts with auto-insert. Auto-insert waits for GPU writes before reusing buffers and avoids waiting on its own task during context teardown. When collecting row data, it skips lookups with a different row stride.
+- Fixed duplicate cache-miss counts in pooled GPU lookups over wide rows and spurious counts from lanes outside a bag.
+- Fixed embedding backward with unweighted `mean` pooling, non-contiguous `grad_output`, and per-sample weights whose dtype differs from `grad_output`.
+- The deduper writes the trailing offset even when every key is unique.
+- With zero worker scatter streams configured, `PipelineGather` makes the caller stream wait for the miss-row scatter.
+- Fixed deadlocks in nested `ThreadPool::execute_n` calls. The call waits for running tasks before propagating failures.
+- `NVLMemBlock` finishes zeroing before returning. `NVLMemBlock` and `ManagedMemBlock` release partially acquired resources on construction failure.
+- Fixed a GPU cache double-free after failed initialization and initialized the hwloc per-socket NUMA node count.
+- LinearUVM DLPack tensors keep their backing memblock alive.
+- Python NVE layers and collections keep C++-bound tensors in place during parent-module `to()`, `cuda()`, and `cpu()` calls.
+- Python layer bindings raise on invalid calls such as `set_ps_table` without a remote table. `NVEmbeddingBase.update`, `insert`, and `erase` require contiguous `int64` key tensors.
+- `embedding_lookup` shape inference returns one row per flattened key, matching the runtime kernel.
+- Export rejects the same NVE layer or collection registered under multiple module paths.
+- `TensorFileFormat` rejects incomplete headers and raises when a requested tensor is absent. `.npy` loading rejects Fortran-order arrays with two or more dimensions.
+- Redis cluster tables report the first error reply from pipelined commands.
+- With a valid table and context, `nve_table_find()` succeeds on empty batches. C API insert, update, and accumulate reject null value or update buffers for nonempty batches.
+- Plugin service callbacks use the C API's exception mapping, including `NVE_ERROR_NOT_IMPLEMENTED`, `NVE_ERROR_CUDA`, and `NVE_ERROR_OUT_OF_MEMORY`.
+### API Changes
+- Exports use metadata **v3**, adding `collections` and memblock `device_ids`. The 26.12 Python and C++ loaders read v1–v3. **Loaders capped at v2, including 26.11, reject 26.12 exports.**
+- Added `nve::BoundsCheckMode` and `nve::OffsetChecker` for explicit C++ offset validation before `lookup`. Core C++ and C API lookups skip per-bag validation. Host pooling still validates the first and last offsets. Pooling kernels clamp malformed bag ranges, except float16/float32 `GPUEmbeddingLayer` pooling, where malformed offsets can cause out-of-bounds reads.
+- Exports save `bounds_check_mode`. `LayerConfigOverrides` accepts `config.bounds_check_mode` for every layer type at load time. The setting applies to pooled lookups.
+- `pynve.nve` adds `pointer_location()` and read-only `device_ids` on `LinearMemBlock`, `NVLMemBlock`, `ManagedMemBlock`, and `HostMemBlock`.
+
 ## NV Embedding Cache 26.11
 ### New Features
 - Added rowwise 8-bit quantized storage for inference: Python layers and `NVEParameterServer` accept `nve.DataType_t.QInt8RowwiseF32`, `QInt8RowwiseF16`, `QUint8RowwiseF32` and `QUint8RowwiseF16` as `data_type`, and lookups and pooling return decoded rows in the type's float precision (see: [python_api.md](docs/python_api.md#quantized-storage-inference))

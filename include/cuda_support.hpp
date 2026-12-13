@@ -21,6 +21,7 @@
 #include <common.hpp>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #ifdef NVE_ENABLE_NVTX
@@ -77,15 +78,21 @@ inline bool cuda_runtime_unloading(const cudaError_t result, const char* skipped
   return true;
 }
 
-// Memory type of `ptr`, or cudaMemoryTypeUnregistered if the runtime cannot tell.
-// A failed query is cleared so it doesn't surface in a later cudaGetLastError.
-inline cudaMemoryType pointer_memory_type(const void* ptr) {
+// Memory type of `ptr` and, for cudaMemoryTypeDevice, the device it lives on (-1 otherwise).
+// Returns {cudaMemoryTypeUnregistered, -1} if the runtime cannot tell. A failed query is
+// cleared so it doesn't surface in a later cudaGetLastError.
+inline std::pair<cudaMemoryType, int> pointer_memory_location(const void* ptr) {
   cudaPointerAttributes attr;
   if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
     cudaGetLastError();
-    return cudaMemoryTypeUnregistered;
+    return {cudaMemoryTypeUnregistered, -1};
   }
-  return attr.type;
+  return {attr.type, attr.type == cudaMemoryTypeDevice ? attr.device : -1};
+}
+
+// Memory type of `ptr`, or cudaMemoryTypeUnregistered if the runtime cannot tell.
+inline cudaMemoryType pointer_memory_type(const void* ptr) {
+  return pointer_memory_location(ptr).first;
 }
 
 /**

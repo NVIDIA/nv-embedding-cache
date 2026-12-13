@@ -234,6 +234,7 @@ int64_t SimpleThreadPool::submit_n(int64_t task_idx, const int64_t num_tasks,
 void SimpleThreadPool::worker_main_(const int64_t worker_idx) {
   // Make thread identifyable at OS level.
   this_thread_name() = to_string(name, "/w", worker_idx);
+  mark_pool_worker_();
 
   auto& tasks_guard{tasks_guard_};
   auto& tasks{tasks_};
@@ -340,6 +341,7 @@ NumaThreadPool::NumaThreadPool(const NumaThreadPoolConfig& config) : base_type(c
   int64_t num_workers{};
   for (const auto& workgroup : workgroups) {
     num_workers += workgroup.num_workers;
+    workgroup_num_workers_.push_back(workgroup.num_workers);
   }
 
   workers_.reserve(to_uint(num_workers));
@@ -396,6 +398,12 @@ ThreadPool::result_type NumaThreadPool::submit(task_type task, int64_t workgroup
   return res;
 }
 
+int64_t NumaThreadPool::workgroup_num_workers(const int64_t workgroup) const noexcept {
+  // Out of range: 0, and the submission that follows reports the bad workgroup.
+  if (workgroup < 0 || workgroup >= num_workgroups()) return 0;
+  return workgroup_num_workers_[to_uint(workgroup)];
+}
+
 int64_t NumaThreadPool::submit_n(int64_t task_idx, const int64_t num_tasks,
                                  const indexed_task_type& task, result_type* results,
                                  const int64_t workgroup) {
@@ -428,6 +436,7 @@ void NumaThreadPool::worker_main_(const uint64_t workgroup_idx, const int64_t wo
   // Select desired NUMA node, and make thread identifyable at OS level.
   bind_thread_to_numa_node(numa_node_idx);
   this_thread_name() = to_string(name, "/g", workgroup_idx, "/w", worker_idx, "/n", numa_node_idx);
+  mark_pool_worker_();
 
   auto& tasks_guard{tasks_guards_[workgroup_idx]};
   auto& tasks{tasks_[workgroup_idx]};

@@ -120,8 +120,8 @@ public:
         uint64_t num_tables = 1;
         float decay_rate = 0.95f;
         bool allocate_data_on_host = false;
-        // Tag value used to mark a free slot. Inserting a key whose tag equals
-        // sentinel_key is undefined behavior.
+        // the invalid key: inserting it is undefined behavior and looking it up
+        // matches empty ways.
         TagT sentinel_key = static_cast<TagT>(-1);
     };
 
@@ -401,11 +401,14 @@ public:
         }
         catch(const ECException& e)
         {
+            // null the pools so the destructor doesn't free them again
             if (h_pool_){
                 this->allocator_->host_free(h_pool_);
+                h_pool_ = nullptr;
             }
             if (d_pool_){
                 this->allocator_->device_free(d_pool_);
+                d_pool_ = nullptr;
             }
             LOG_ERROR_AND_RETURN(e);
         }
@@ -664,8 +667,6 @@ private:
 
     void check_tag_key_config() const
     {
-        constexpr IndexT max_key = std::numeric_limits<IndexT>::max();
-
         // currently handling float keys and float tags isn't supported and will cause problems
         if (!std::numeric_limits<TagT>::is_integer || !std::numeric_limits<IndexT>::is_integer)
         {
@@ -678,9 +679,10 @@ private:
             EC_THROW(ECERROR_BAD_KEY_TAG_CONFIG);
         }
 
-        if (std::numeric_limits<TagT>::max() < max_key)
+        // the tag stores the full key (see embed_cache_construct_tag), so it must be at least as wide
+        if (sizeof(TagT) < sizeof(IndexT))
         {
-            Log(LogLevel_t::Warning, "Maximum supported key is %llu", static_cast<uint64_t>(std::numeric_limits<TagT>::max())*num_sets_ + (num_sets_-1));
+            EC_THROW(ECERROR_BAD_KEY_TAG_CONFIG);
         }
     }
 

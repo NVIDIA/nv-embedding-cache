@@ -26,3 +26,7 @@ include_directories(${PROJECT_SOURCE_DIR}/googletest/googletest/include)
 target_link_libraries(gpu_table_test PUBLIC gtest_main)
 target_link_libraries(gpu_table_test PUBLIC nve-common)
 target_link_libraries(gpu_table_test PUBLIC CUDA::cuda_driver CUDA::cudart)
+if (NVE_DRIVERLESS_BUILD)
+  # Lets tests skip cases that need driver-API features (e.g. NVLMemBlock).
+  target_compile_definitions(gpu_table_test PRIVATE NVE_DRIVERLESS_BUILD)
+endif()

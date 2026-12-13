@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <default_allocator.hpp>
+#include "cuda_ops/cuda_common.h"
 #include <cuda_runtime_api.h>
 #include <cstring>
 #include <thread>
@@ -94,6 +95,35 @@ TEST(DefaultAllocatorProbe, HugepageProbeNeverThrows) {
     EXPECT_NO_THROW(bits = get_largest_hugepage_bits(size_t(1) << 62));
     EXPECT_EQ(bits, 0u);  // nobody has that many huge pages
     EXPECT_NO_THROW(get_largest_hugepage_bits(4096));
+}
+
+// Reports 1 GiB huge pages as available although none are reserved, like a probe that counted
+// pages another process has reserved but not yet faulted in.
+class StaleHugepageAllocator : public DefaultAllocator {
+public:
+    StaleHugepageAllocator() : DefaultAllocator(size_t(1) << 21) {}
+protected:
+    size_t hugepage_bits_for(size_t) const noexcept override { return 30; }
+};
+
+TEST(DefaultAllocatorHugepages, FailedHugepageMapFallsBackToPinned) {
+    if (!driver_available()) {
+        GTEST_SKIP() << "no CUDA driver: host_allocate takes the driverless mmap path";
+    }
+    if (get_largest_hugepage_bits(size_t(1) << 30) == 30) {
+        GTEST_SKIP() << "1 GiB huge pages are available, so the mapping wouldn't fail";
+    }
+    StaleHugepageAllocator alloc;
+    constexpr size_t sz = size_t(1) << 21;
+    void* ptr = nullptr;
+    ASSERT_EQ(alloc.host_allocate(&ptr, sz), cudaSuccess);
+    ASSERT_NE(ptr, nullptr);
+    // The failed mapping must fall back to cudaMallocHost, i.e. CUDA pinned host memory.
+    cudaPointerAttributes attr{};
+    ASSERT_EQ(cudaPointerGetAttributes(&attr, ptr), cudaSuccess);
+    EXPECT_EQ(attr.type, cudaMemoryTypeHost);
+    std::memset(ptr, 0x5a, sz);
+    EXPECT_EQ(alloc.host_free(ptr), cudaSuccess);
 }
 
 // The default allocator is shared by every context: its bookkeeping must survive concurrent use.

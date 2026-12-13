@@ -96,6 +96,23 @@ TEST(StatusMapping, CudaFailureIsReportedAsCudaError) {
   cudaGetLastError();  // clear any sticky error for later tests
 }
 
+// A cache that doesn't fit in device memory fails in the embedding cache's own allocation, which
+// must surface as NVE_ERROR_OUT_OF_MEMORY.
+TEST(StatusMapping, CacheAllocationFailureIsReportedAsOutOfMemory) {
+  size_t free_bytes = 0, total_bytes = 0;
+  ASSERT_EQ(cudaSuccess, cudaMemGetInfo(&free_bytes, &total_bytes));
+  nve_gpu_table_config_t cfg;
+  ASSERT_EQ(NVE_SUCCESS, nve_gpu_table_config_init(&cfg, sizeof(cfg)));
+  cfg.device_id = 0;
+  cfg.cache_size = static_cast<uint64_t>(total_bytes) * 2;
+  cfg.row_size_in_bytes = 64;
+  cfg.value_dtype = NVE_DTYPE_FLOAT32;
+  nve_table_t table = nullptr;
+  EXPECT_EQ(NVE_ERROR_OUT_OF_MEMORY, nve_gpu_table_create(&table, NVE_KEY_INT64, &cfg, nullptr));
+  if (table) nve_table_destroy(table);
+  cudaGetLastError();  // clear the failed allocation's error for later tests
+}
+
 // An unimplemented code path must surface as NVE_ERROR_NOT_IMPLEMENTED.
 TEST(StatusMapping, NotImplementedIsReportedAsNotImplemented) {
   constexpr int64_t row_size = 64;
@@ -149,10 +166,36 @@ TEST_F(HostTableTest, ZeroKeysIsANoOpForUpdate) {
 TEST_F(HostTableTest, ZeroKeysIsANoOpForErase) {
   EXPECT_EQ(NVE_SUCCESS, nve_table_erase(table_, ctx_, 0, nullptr));
 }
+// An empty find must not stage outputs that live elsewhere than the table (nothing to allocate).
+TEST_F(HostTableTest, ZeroKeysIsANoOpForFindIntoDeviceValues) {
+  void* d_values = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaMalloc(&d_values, sizeof(int64_t)));
+  nve::DevicePtr<void> values_owner(d_values);
+  int64_t key = 0;
+  EXPECT_EQ(NVE_SUCCESS,
+            nve_table_find(table_, ctx_, 0, &key, nullptr, sizeof(int64_t), d_values, nullptr));
+}
+TEST(GpuTableZeroKeys, FindIntoHostValuesIsANoOp) {
+  nve_gpu_table_config_t cfg;
+  ASSERT_EQ(NVE_SUCCESS, nve_gpu_table_config_init(&cfg, sizeof(cfg)));
+  cfg.device_id = 0;
+  cfg.cache_size = 1 << 20;
+  cfg.row_size_in_bytes = 64;
+  cfg.value_dtype = NVE_DTYPE_FLOAT32;
+  nve_table_t table = nullptr;
+  ASSERT_EQ(NVE_SUCCESS, nve_gpu_table_create(&table, NVE_KEY_INT64, &cfg, nullptr));
+  TablePtr table_owner(table);
+  nve_context_t ctx = nullptr;
+  ASSERT_EQ(NVE_SUCCESS, nve_table_create_execution_context(table, &ctx, nullptr, nullptr, nullptr, nullptr));
+  ContextPtr ctx_owner(ctx);
+  int64_t key = 0;
+  std::vector<uint8_t> values(64);
+  EXPECT_EQ(NVE_SUCCESS, nve_table_find(table, ctx, 0, &key, nullptr, 64, values.data(), nullptr));
+}
 
 // ---------------------------------------------------------------------------------
 // NULL keys with n > 0 must be rejected with NVE_ERROR_INVALID_ARGUMENT rather than
-// dereferenced (keys is the one non-optional buffer of these operations).
+// dereferenced (keys is required by every operation; values/updates by modify ops, below).
 // ---------------------------------------------------------------------------------
 TEST_F(HostTableTest, NullKeysWithPositiveCountIsRejectedForFind) {
   EXPECT_EQ(NVE_ERROR_INVALID_ARGUMENT,
@@ -176,6 +219,24 @@ TEST_F(HostTableTest, NullKeysWithPositiveCountIsRejectedForUpdateAccumulate) {
 }
 TEST_F(HostTableTest, NullKeysWithPositiveCountIsRejectedForErase) {
   EXPECT_EQ(NVE_ERROR_INVALID_ARGUMENT, nve_table_erase(table_, ctx_, 1, nullptr));
+}
+
+// NULL values/updates with n > 0 must likewise be rejected, not dereferenced by the table.
+TEST_F(HostTableTest, NullValuesWithPositiveCountIsRejectedForInsert) {
+  const int64_t key = 1;
+  EXPECT_EQ(NVE_ERROR_INVALID_ARGUMENT,
+            nve_table_insert(table_, ctx_, 1, &key, sizeof(int64_t), sizeof(int64_t), nullptr));
+}
+TEST_F(HostTableTest, NullValuesWithPositiveCountIsRejectedForUpdate) {
+  const int64_t key = 1;
+  EXPECT_EQ(NVE_ERROR_INVALID_ARGUMENT,
+            nve_table_update(table_, ctx_, 1, &key, sizeof(int64_t), sizeof(int64_t), nullptr));
+}
+TEST_F(HostTableTest, NullUpdatesWithPositiveCountIsRejectedForUpdateAccumulate) {
+  const int64_t key = 1;
+  EXPECT_EQ(NVE_ERROR_INVALID_ARGUMENT,
+            nve_table_update_accumulate(table_, ctx_, 1, &key, sizeof(double), sizeof(double),
+                                        nullptr, NVE_DTYPE_FLOAT64));
 }
 
 // ---------------------------------------------------------------------------------

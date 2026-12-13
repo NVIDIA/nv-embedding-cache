@@ -33,6 +33,7 @@
 namespace nve {
 
 template <typename IndexT> class NVEmbedBinding;
+class NVEmbeddingCollectionBinding;
 
 /**
  * Global registry mapping per-layer marker pointers to NVEmbedBinding instances.
@@ -53,6 +54,12 @@ public:
     std::shared_ptr<NVEmbedBinding<int64_t>> get_binding(const void* marker_ptr);
     void unregister_binding(const void* marker_ptr);
 
+    // Collections (nve_ops::collection_lookup*) live in their own map, keyed the same way by the
+    // collection's marker tensor.
+    void register_collection(const void* marker_ptr, std::shared_ptr<NVEmbeddingCollectionBinding> collection);
+    std::shared_ptr<NVEmbeddingCollectionBinding> get_collection(const void* marker_ptr);
+    void unregister_collection(const void* marker_ptr);
+
 private:
     NVELayerRegistry() = default;
     ~NVELayerRegistry() = default;
@@ -60,6 +67,7 @@ private:
     NVELayerRegistry& operator=(const NVELayerRegistry&) = delete;
 
     std::unordered_map<const void*, std::shared_ptr<NVEmbedBinding<int64_t>>> entries_;
+    std::unordered_map<const void*, std::shared_ptr<NVEmbeddingCollectionBinding>> collections_;
     // Reader-writer lock: get_binding (per-op hot path) takes a shared lock so
     // concurrent dispatches don't serialize; register/unregister (load/teardown)
     // take an exclusive lock.
@@ -83,6 +91,16 @@ enum BindingDtype : int {
 };
 
 int64_t binding_embedding_dim(const std::shared_ptr<NVEmbedBinding<int64_t>>& b);
+
+// CUDA device of the binding's layer, or -1 for a host-only layer.
+int binding_device_id(const std::shared_ptr<NVEmbedBinding<int64_t>>& b);
+
+// True if the binding's lookups never wait on the host (they only enqueue stream work).
+bool binding_lookup_is_async(const std::shared_ptr<NVEmbedBinding<int64_t>>& b);
+
+// Waits for and drops the binding's execution context for `stream` (no-op if there is none).
+void binding_release_exec_context(const std::shared_ptr<NVEmbedBinding<int64_t>>& b,
+                                  std::uint64_t stream);
 
 // Returns a BindingDtype tag for the binding's lookup output dtype (dequantized
 // float type for rowwise-quantized storage).

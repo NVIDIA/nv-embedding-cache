@@ -107,6 +107,16 @@ class HKey final {
 // True when the table stores each entry as a plain Redis string (`MSET`/`MGET`/`DEL`): a standalone
 // server with no shared hash key set. The other modes (single shared hash, or multi-hash sharding)
 // store entries as fields of Redis hashes.
+// Runs a pipeline and throws on the first error reply. redis++ only raises a queued command's error
+// when its reply is read, so unread replies (e.g. -OOM, WRONGTYPE, MOVED) would be lost.
+inline static sw::redis::QueuedReplies exec_checked(sw::redis::Pipeline& pipe) {
+  sw::redis::QueuedReplies replies{pipe.exec()};
+  for (std::size_t i{}; i < replies.size(); ++i) {
+    replies.get(i);
+  }
+  return replies;
+}
+
 inline static bool is_string_mode(const redis_conn_ptr_t& conn,
                                   const RedisClusterTableConfig& config) {
   return conn->is_single_node() && config.hash_key.empty();
@@ -334,7 +344,7 @@ void RedisClusterTable<KeyType, MetaType, PartitionerType>::erase(context_ptr_t&
           sw::redis::Pipeline pipe{cluster->pipeline(v_key)};
           pipe.hdel(v_key, k_views.begin(), k_views.end());
           pipe.hdel(m_key, k_views.begin(), k_views.end());
-          pipe.exec();
+          exec_checked(pipe);
         }};
 
         for (int64_t ij{}; ij < n; ++ij) {
@@ -450,7 +460,7 @@ void RedisClusterTable<KeyType, MetaType, PartitionerType>::insert(
         (void)m_key;
       }
       pipe.hdel(v_key, k_views.begin(), k_views.end());
-      pipe.exec();
+      exec_checked(pipe);
     }};
 
     do {
@@ -564,7 +574,7 @@ void RedisClusterTable<KeyType, MetaType, PartitionerType>::insert(
 
           NVE_LOG_VERBOSE_("RedisCluster table ", table_id, " part ", part_idx,
                            ": Updating meta data for ", batch_size, " entries");
-          pipe.exec();
+          exec_checked(pipe);
         }
       } else {
         static_assert(dependent_false_v<meta_type>, "Overflow handler not implemented.");
@@ -626,7 +636,7 @@ void RedisClusterTable<KeyType, MetaType, PartitionerType>::insert(
         pipe.hset(v_key, kv_views.begin(), kv_views.end());
         pipe.hlen(v_key);
 
-        sw::redis::QueuedReplies replies{pipe.exec()};
+        sw::redis::QueuedReplies replies{exec_checked(pipe)};
         part_size = replies.get<long long>(replies.size() - 1);
       }
 
@@ -682,7 +692,7 @@ void RedisClusterTable<KeyType, MetaType, PartitionerType>::insert(
             }
             pipe.hlen(v_key);
 
-            sw::redis::QueuedReplies replies{pipe.exec()};
+            sw::redis::QueuedReplies replies{exec_checked(pipe)};
             part_size = replies.get<long long>(replies.size() - 1);
           }
 
@@ -1334,7 +1344,7 @@ int64_t RedisClusterTable<KeyType, MetaType, PartitionerType>::find_(
           for (const sw::redis::StringView& k_view : meta_k_views) {
             pipe.hincrby(m_key, k_view, meta_value);
           }
-          pipe.exec();
+          exec_checked(pipe);
           meta_k_views.clear();
         }
         (void)meta_km_views;

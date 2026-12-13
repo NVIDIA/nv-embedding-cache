@@ -46,7 +46,7 @@ void validate_quant_pool_types_and_stride(
     const GPUEmbeddingLayerConfig& config,
     const EmbeddingLayerBase::PoolingParams& pool_params,
     int64_t output_stride) {
-  const DataType_t required_output_type = quant_rowwise_output_dtype(config.value_dtype);
+  const DataType_t required_output_type = quantized_output_dtype(config.value_dtype);
   NVE_CHECK_ARG_(pool_params.output_type == required_output_type,
                  "Quantized GPU embedding output type must match the quantization metadata precision");
   const int64_t value_count = row_num_elements(config.value_dtype, config.embedding_width_in_bytes);
@@ -186,7 +186,7 @@ int64_t gpu_find_raw(context_ptr_t& ctx, const GPUEmbeddingLayerConfig& config,
   NVE_CHECK_(num_keys <= INT_MAX, "Number of keys exceeding max int value is not supported");
   NVE_CHECK_(config.embedding_width_in_bytes <= INT_MAX, "Embedding width exceeding max int value is not supported");
 
-  if (is_quant_rowwise(config.value_dtype)) {
+  if (is_quantized(config.value_dtype)) {
     // Reuse the Float16 identity specialization as a byte-preserving raw-row gather. Quantized GPU
     // rows are required to have an even byte width, so treating the complete row (including scale
     // and offset metadata) as half elements copies every bit without interpreting the payload.
@@ -296,8 +296,11 @@ GPUEmbeddingLayer<KeyType>::GPUEmbeddingLayer(const GPUEmbeddingLayerConfig& con
     NVE_CHECK_(config_.num_embeddings > 0, "Invalid number of embeddings");
     NVE_CHECK_(config_.value_dtype == DataType_t::Float32 ||
                    config_.value_dtype == DataType_t::Float16 ||
-                   is_quant_rowwise(config_.value_dtype),
+                   is_quantized(config_.value_dtype),
                "Unsupported GPU embedding table value type");
+    if (is_quant_int4_group(config_.value_dtype)) {
+      row_num_elements(config_.value_dtype, config_.embedding_width_in_bytes);
+    }
     if (is_quant_rowwise(config_.value_dtype)) {
       NVE_CHECK_(config_.embedding_width_in_bytes % sizeof(__half) == 0,
                  "Quantized GPU embedding row width must be even");
@@ -317,6 +320,9 @@ GPUEmbeddingLayer<KeyType>::GPUEmbeddingLayer(const GPUEmbeddingLayerConfig& con
     contexts_ = std::make_shared<ContextRegistry>();
     NVE_CHECK_(contexts_ != nullptr, "Failed to create context registry");
     
+    // The modify event/stream must live on the layer's device, not the caller's current one.
+    ScopedDevice scope_device(config_.device_id);
+
     // create modify event
     NVE_CHECK_(cudaEventCreate(&modify_in_progress_, cudaEventDisableTiming));
 
@@ -327,6 +333,7 @@ GPUEmbeddingLayer<KeyType>::GPUEmbeddingLayer(const GPUEmbeddingLayerConfig& con
 template <typename KeyType>
 GPUEmbeddingLayer<KeyType>::~GPUEmbeddingLayer() {
   // destroy modify event and stream (will be destroyed once the work is finished)
+  ScopedDevice scope_device(config_.device_id);
   NVE_CHECK_(cudaEventDestroy(modify_in_progress_));
   NVE_CHECK_(cudaStreamDestroy(private_modify_stream_));
 }
@@ -338,15 +345,16 @@ void GPUEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_ke
   NVE_NVTX_SCOPED_FUNCTION_COL1_();
   ScopedDevice scope_device(config_.device_id);
   NVE_CHECK_ARG_(num_keys >= 0, "Invalid num_keys");
-  NVE_CHECK_ARG_(keys != nullptr, "Invalid keys buffer");
-  NVE_CHECK_ARG_(output != nullptr, "Invalid output buffer");
+  // Zero keys may come with null buffers; finish_empty_lookup checks output if there are bags.
+  NVE_CHECK_ARG_(keys != nullptr || num_keys == 0, "Invalid keys buffer");
+  NVE_CHECK_ARG_(output != nullptr || num_keys == 0, "Invalid output buffer");
   NVE_CHECK_ARG_(hitmask == nullptr, "Hitmask is not supported for GPU embedding layer");
   NVE_CHECK_ARG_(ctx != nullptr, "Invalid layer context");
   NVE_CHECK_ARG_(num_keys <= INT_MAX, "Number of keys exceeding max int value is not supported");
   NVE_CHECK_(config_.embedding_width_in_bytes <= INT_MAX,
              "Embedding width exceeding max int value is not supported");
 
-  const bool quantized = is_quant_rowwise(config_.value_dtype);
+  const bool quantized = is_quantized(config_.value_dtype);
   const bool concatenate =
       pool_params && pool_params->pooling_type == PoolingType_t::Concatenate;
   const bool raw_concatenate = is_pooling_raw_concat(pool_params, config_.value_dtype);
@@ -362,7 +370,7 @@ void GPUEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_ke
                      "Output stride must be the same as embedding width");
       NVE_CHECK_ARG_(pool_params->output_type == config_.value_dtype,
                      "GPU embedding layer requires pooled output type to match the table value type");
-      if (!concatenate && pool_params->weights != nullptr) {
+      if (is_weighted_pooling(pool_params->pooling_type) && pool_params->weights != nullptr) {
         NVE_CHECK_ARG_(pool_params->weight_type == config_.value_dtype,
                        "GPU embedding layer requires weight type to match the table value type");
       }
@@ -370,6 +378,13 @@ void GPUEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_ke
   } else {
     NVE_CHECK_ARG_(output_stride == config_.embedding_width_in_bytes,
                    "Output stride must be the same as embedding width");
+  }
+
+  // Empty lookup: nothing to gather, and no scratch buffers are taken for zero sizes.
+  if (num_keys == 0) {
+    finish_empty_lookup(ctx, pool_params, config_.value_dtype, config_.embedding_width_in_bytes,
+                        output, output_stride, hitrates);
+    return;
   }
 
   const cudaStream_t lookup_stream = ctx->get_lookup_stream();
@@ -448,8 +463,9 @@ void GPUEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t num_ke
       d_offsets = offsets_bw->access_buffer(cudaMemoryTypeDevice, true /*copy_content*/, lookup_stream);
     }
 
+    // cuEmbed weights rows whenever it gets a weights pointer; only Weighted* modes use them.
     const void* d_weights = nullptr;
-    if (pool_params->weights != nullptr) {
+    if (is_weighted_pooling(pool_params->pooling_type) && pool_params->weights != nullptr) {
       const auto weights_buffer_size = dtype_size(pool_params->weight_type) * num_keys;
       auto weights_bw = std::make_shared<BufferWrapper<const void>>(ctx, "weights", pool_params->weights, weights_buffer_size);
       d_weights = weights_bw->access_buffer(cudaMemoryTypeDevice, true /*copy_content*/, lookup_stream);
@@ -553,10 +569,14 @@ void GPUEmbeddingLayer<KeyType>::accumulate(context_ptr_t& ctx, const int64_t nu
   NVE_CHECK_(num_keys >= 0, "Invalid num_keys");
   NVE_CHECK_(keys != nullptr, "Invalid keys buffer");
   NVE_CHECK_(values != nullptr, "Invalid values buffer");
-  NVE_CHECK_(!is_quant_rowwise(config_.value_dtype),
+  NVE_CHECK_(!is_quantized(config_.value_dtype),
              "Accumulate is not supported for quantized GPU embedding tables");
+  // The kernel is picked by value_type and also reinterprets the table rows as that type.
+  NVE_CHECK_ARG_(value_type == config_.value_dtype, "Accumulate value type must match the table value type");
   NVE_CHECK_(value_size == config_.embedding_width_in_bytes, "Invalid value size");
   NVE_CHECK_(table_id < get_num_tables(), "Invalid table_id");
+  // The accumulate kernels index values in elements, not bytes.
+  NVE_CHECK_ARG_(value_stride % dtype_size(value_type) == 0, "Value stride must be a multiple of the element size");
 
   auto layer_ctx = std::dynamic_pointer_cast<LayerExecutionContext>(ctx);
   NVE_CHECK_(layer_ctx != nullptr, "Invalid layer context");

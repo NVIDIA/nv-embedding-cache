@@ -51,6 +51,9 @@ protected:
 // Bytes needed for num_embeddings rows of row_size elements; throws on overflow.
 size_t memblock_size_in_bytes(size_t row_size, size_t num_embeddings, nve::DataType_t dtype);
 
+// Plain allocation on one GPU (device_id >= 0) or in pinned host memory (device_id = -1).
+// For a host table with a GPU cache prefer ManagedMemBlock: the CUDA driver handles its
+// pages better than a host LinearMemBlock.
 class LinearMemBlock : public MemBlock {
 public:
     LinearMemBlock(size_t row_size, size_t num_embeddings, nve::DataType_t dtype, int device_id = -1);
@@ -58,6 +61,10 @@ public:
     ~LinearMemBlock();
     void* get_ptr() const override;
     size_t get_size_in_bytes() const override { return size_; }
+    // Devices this block was allocated on or bound to. Empty means host-only.
+    std::vector<int> get_device_ids() const {
+        return device_id_ < 0 ? std::vector<int>{} : std::vector<int>{device_id_};
+    }
 
 private:
     void* ptr_;
@@ -66,6 +73,8 @@ private:
     int device_id_;
 };
 
+// Managed memory preferring the host, with access hints for gpu_ids. The preferred
+// storage for a host table with a GPU cache (e.g. LinearUVM).
 class ManagedMemBlock : public MemBlock {
 public:
     ManagedMemBlock(size_t row_size, size_t num_embeddings, nve::DataType_t dtype, const std::vector<int>& gpu_ids);
@@ -73,10 +82,14 @@ public:
     ~ManagedMemBlock();
     void* get_ptr() const override;
     size_t get_size_in_bytes() const override { return size_; }
+    // Devices this block was set up for (the gpu_ids it was built with). The memory
+    // itself lives in host memory and migrates.
+    const std::vector<int>& get_device_ids() const { return gpu_ids_; }
 
 private:
     void* ptr_;
     size_t size_;
+    std::vector<int> gpu_ids_;
 };
 
 class NVLMemBlock : public MemBlock {
@@ -86,11 +99,14 @@ public:
     ~NVLMemBlock();
     void* get_ptr() const override;
     size_t get_size_in_bytes() const override { return total_bytes_; }
+    // Devices this block was allocated on (the GPUs it spans).
+    const std::vector<int>& get_device_ids() const { return gpu_ids_; }
 
 private:
     CUdeviceptr ptr_;
     std::vector<CUmemGenericAllocationHandle> handles_;
     size_t total_bytes_;
+    std::vector<int> gpu_ids_;
 };
 
 class CUDADistributedBuffer;
@@ -153,6 +169,8 @@ public:
     ~HostMemBlock();
     void* get_ptr() const override;
     size_t get_size_in_bytes() const override { return size_; }
+    // Always empty: host-only.
+    std::vector<int> get_device_ids() const { return {}; }
 
 private:
     void* ptr_;

@@ -606,6 +606,40 @@ bool gpu_test_device_available() {
   return status == cudaSuccess && num_devices > 0;
 }
 
+// The accumulate kernel follows value_type and reads the table rows as that type too: fp16 updates
+// sized like an fp32 row must be rejected, not added half-wise into the fp32 rows.
+TEST(GPUValidation, AccumulateRejectsMismatchedValueType) {
+  if (!gpu_test_device_available()) GTEST_SKIP();
+  constexpr int64_t num_rows = 4;
+  constexpr int64_t row_size = 64;
+  constexpr size_t total_floats = static_cast<size_t>(num_rows * row_size) / sizeof(float);
+  std::vector<float> ref_table(total_floats, 1.f);
+  float* raw_table = nullptr;
+  NVE_CHECK_(cudaMalloc(&raw_table, total_floats * sizeof(float)));
+  DevicePtr<float> d_table(raw_table);
+  NVE_CHECK_(cudaMemcpy(d_table.get(), ref_table.data(), total_floats * sizeof(float), cudaMemcpyHostToDevice));
+
+  GPUEmbeddingLayerConfig cfg;
+  cfg.device_id = 0;
+  cfg.num_embeddings = num_rows;
+  cfg.embedding_width_in_bytes = row_size;
+  cfg.embedding_table = d_table.get();
+  cfg.value_dtype = DataType_t::Float32;
+  auto layer = std::make_shared<GPUEmbeddingLayer<int64_t>>(cfg);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  const std::vector<int64_t> keys{0, 1, 2, 3};
+  std::vector<__half> updates(keys.size() * row_size / sizeof(__half), __float2half(1.f));
+  EXPECT_THROW(layer->accumulate(ctx, static_cast<int64_t>(keys.size()), keys.data(), row_size, row_size,
+                                 updates.data(), DataType_t::Float16, -1 /*table_id*/),
+               Exception);
+  NVE_CHECK_(cudaDeviceSynchronize());
+
+  std::vector<float> result(total_floats);
+  NVE_CHECK_(cudaMemcpy(result.data(), d_table.get(), total_floats * sizeof(float), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(result, ref_table);
+}
+
 TEST(GPUOutOfRangeKeys, UpdateIgnoresOutOfRangeKeys) {
   if (!gpu_test_device_available()) GTEST_SKIP();
   RunGpuLayerOutOfRangeKeysTest(false /*accumulate*/);
@@ -1187,5 +1221,199 @@ INSTANTIATE_TEST_SUITE_P(
         GPUTestCase({ int64_t(1) << 30, int64_t(1) << 10, int64_t(1) << 11, DataType_t::Float32}),  // Medium
         GPUTestCase({ int64_t(1) << 30, int64_t(1) << 10, int64_t(1) << 11, DataType_t::Float32})   // Medium
       ));
+
+// A layer on a non-current device must create its modify stream/event there: update() launches on
+// that stream under the layer's device. Needs >= 2 GPUs.
+TEST(GPUMultiDevice, UpdateOnNonCurrentDevice) {
+  using IndexT = int64_t;
+  int num_devices = 0;
+  NVE_CHECK_(cudaGetDeviceCount(&num_devices));
+  if (num_devices < 2) {
+    GTEST_SKIP() << "Needs at least 2 GPUs";
+  }
+  const int layer_device = num_devices - 1;
+  constexpr int64_t num_rows = 16;
+  constexpr int64_t row_size = 64;
+  constexpr size_t row_floats = static_cast<size_t>(row_size) / sizeof(float);
+
+  NVE_CHECK_(cudaSetDevice(layer_device));
+  float* raw_table = nullptr;
+  NVE_CHECK_(cudaMalloc(&raw_table, num_rows * row_size));
+  DevicePtr<float> d_table(raw_table);
+  NVE_CHECK_(cudaMemset(d_table.get(), 0, num_rows * row_size));
+  NVE_CHECK_(cudaSetDevice(0));
+
+  GPUEmbeddingLayerConfig cfg;
+  cfg.device_id = layer_device;
+  cfg.num_embeddings = num_rows;
+  cfg.embedding_width_in_bytes = row_size;
+  cfg.embedding_table = d_table.get();
+  cfg.value_dtype = DataType_t::Float32;
+  auto layer = std::make_shared<GPUEmbeddingLayer<IndexT>>(cfg);
+  int current = -1;
+  NVE_CHECK_(cudaGetDevice(&current));
+  EXPECT_EQ(current, 0) << "constructor must restore the caller's device";
+
+  std::vector<IndexT> keys{2, 5, 11};
+  std::vector<float> updates(keys.size() * row_floats);
+  for (size_t i = 0; i < updates.size(); ++i) updates[i] = static_cast<float>(i + 1);
+  {
+    auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+    layer->update(ctx, static_cast<int64_t>(keys.size()), keys.data(), row_size, row_size, updates.data(), -1);
+    ctx->wait();
+  }
+  NVE_CHECK_(cudaSetDevice(layer_device));
+  NVE_CHECK_(cudaDeviceSynchronize());
+  std::vector<float> table(static_cast<size_t>(num_rows) * row_floats);
+  NVE_CHECK_(cudaMemcpy(table.data(), d_table.get(), num_rows * row_size, cudaMemcpyDeviceToHost));
+  for (size_t k = 0; k < keys.size(); ++k) {
+    for (size_t j = 0; j < row_floats; ++j) {
+      ASSERT_FLOAT_EQ(table[static_cast<size_t>(keys[k]) * row_floats + j], updates[k * row_floats + j])
+          << "key " << keys[k] << " float " << j;
+    }
+  }
+  layer.reset();
+  NVE_CHECK_(cudaSetDevice(0));
+}
+
+enum class ZeroKeySource { Host, Device, Null };
+
+// Zero-key lookups on a fresh context must succeed for any keys pointer (host, device or null) and
+// any output alignment. CSR pooling with zero keys still yields empty, zeroed bags.
+static void ExpectZeroKeyLookup(std::shared_ptr<GPUEmbeddingLayer<int64_t>> layer, ZeroKeySource source,
+                                size_t offset, int64_t stride, int64_t output_rows,
+                                const EmbeddingLayerBase::PoolingParams* pp) {
+  constexpr uint8_t pad = 0xAB;
+  const size_t out_bytes = static_cast<size_t>(output_rows * stride);
+  const size_t alloc_bytes = offset + out_bytes + 1;
+  void* keys_ptr = nullptr;
+  void* out_ptr = nullptr;
+  NVE_CHECK_(cudaMalloc(&keys_ptr, sizeof(int64_t)));
+  NVE_CHECK_(cudaMalloc(&out_ptr, alloc_bytes));
+  DevicePtr<void> d_keys(keys_ptr);
+  DevicePtr<void> out(out_ptr);
+  NVE_CHECK_(cudaMemset(out_ptr, pad, alloc_bytes));
+  const int64_t host_key = 0;
+  const int64_t* keys = source == ZeroKeySource::Host     ? &host_key
+                        : source == ZeroKeySource::Device ? static_cast<const int64_t*>(keys_ptr)
+                                                          : nullptr;
+
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+  ASSERT_NO_THROW(layer->lookup(ctx, 0, keys, static_cast<int8_t*>(out_ptr) + offset, stride,
+                                nullptr, pp, nullptr));
+  ctx->wait();
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<uint8_t> got(alloc_bytes);
+  NVE_CHECK_(cudaMemcpy(got.data(), out_ptr, alloc_bytes, cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < alloc_bytes; ++i) {
+    const bool in_output = i >= offset && i < offset + out_bytes;
+    ASSERT_EQ(got[i], in_output ? 0 : pad) << "byte " << i;
+  }
+}
+
+TEST(GPULayerZeroKeys, PlainAndPooled) {
+  if (!gpu_test_device_available()) GTEST_SKIP();
+  constexpr int64_t num_rows = 16;
+  constexpr int64_t value_count = 32;
+  const int64_t csr_offsets[] = {0, 0, 0};
+  for (const DataType_t dtype : {DataType_t::Float32, DataType_t::QInt8RowwiseF32}) {
+    const int64_t row_bytes = row_size_in_bytes(dtype, value_count);
+    int8_t* raw_table = nullptr;
+    NVE_CHECK_(cudaMalloc(&raw_table, static_cast<size_t>(num_rows * row_bytes)));
+    DevicePtr<int8_t> d_table(raw_table);
+    NVE_CHECK_(cudaMemset(raw_table, 0, static_cast<size_t>(num_rows * row_bytes)));
+
+    GPUEmbeddingLayerConfig cfg;
+    cfg.device_id = 0;
+    cfg.num_embeddings = num_rows;
+    cfg.embedding_width_in_bytes = row_bytes;
+    cfg.embedding_table = raw_table;
+    cfg.value_dtype = dtype;
+    auto layer = std::make_shared<GPUEmbeddingLayer<int64_t>>(cfg);
+
+    EmbeddingLayerBase::PoolingParams fixed;
+    fixed.pooling_type = PoolingType_t::Sum;
+    fixed.sparse_type = SparseType_t::Fixed;
+    fixed.fixed_hotness = 2;
+    fixed.output_type = DataType_t::Float32;
+    EmbeddingLayerBase::PoolingParams csr = fixed;
+    csr.sparse_type = SparseType_t::CSR;
+    csr.csr_offsets = csr_offsets;
+    csr.num_csr_offsets = 3;
+    const int64_t pooled_stride = value_count * static_cast<int64_t>(sizeof(float));
+
+    for (const auto source : {ZeroKeySource::Host, ZeroKeySource::Device, ZeroKeySource::Null}) {
+      for (const size_t offset : {size_t{0}, size_t{4}}) {
+        SCOPED_TRACE(::testing::Message() << "dtype " << static_cast<int>(dtype) << " key source "
+                                          << static_cast<int>(source) << " offset " << offset);
+        ExpectZeroKeyLookup(layer, source, offset, row_bytes, 0, nullptr);
+        ExpectZeroKeyLookup(layer, source, offset, pooled_stride, 0, &fixed);
+        ExpectZeroKeyLookup(layer, source, offset, pooled_stride, 2, &csr);
+      }
+    }
+
+    // A null output is fine when there are no output rows, but CSR bags still need one.
+    auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+    EXPECT_NO_THROW(layer->lookup(ctx, 0, nullptr, nullptr, row_bytes, nullptr, nullptr, nullptr));
+    EXPECT_NO_THROW(layer->lookup(ctx, 0, nullptr, nullptr, pooled_stride, nullptr, &fixed, nullptr));
+    EXPECT_THROW(layer->lookup(ctx, 0, nullptr, nullptr, pooled_stride, nullptr, &csr, nullptr),
+                 InvalidArgumentError);
+  }
+}
+
+// Sum/Mean must ignore a weights pointer left in PoolingParams, as the other layers do;
+// cuEmbed weights rows whenever it is given one.
+TEST(GPUPooling, UnweightedModesIgnoreWeights) {
+  if (!gpu_test_device_available()) GTEST_SKIP();
+  constexpr int64_t num_rows = 8;
+  constexpr int64_t row_floats = 16;
+  constexpr int64_t row_size = row_floats * static_cast<int64_t>(sizeof(float));
+  std::vector<float> host_table(static_cast<size_t>(num_rows * row_floats));
+  for (int64_t r = 0; r < num_rows; ++r) {
+    std::fill_n(host_table.begin() + r * row_floats, row_floats, static_cast<float>(r + 1));
+  }
+  float* raw_table = nullptr;
+  NVE_CHECK_(cudaMalloc(&raw_table, host_table.size() * sizeof(float)));
+  DevicePtr<float> d_table(raw_table);
+  NVE_CHECK_(cudaMemcpy(d_table.get(), host_table.data(), host_table.size() * sizeof(float),
+                        cudaMemcpyHostToDevice));
+
+  GPUEmbeddingLayerConfig cfg;
+  cfg.device_id = 0;
+  cfg.num_embeddings = num_rows;
+  cfg.embedding_width_in_bytes = row_size;
+  cfg.embedding_table = d_table.get();
+  cfg.value_dtype = DataType_t::Float32;
+  auto layer = std::make_shared<GPUEmbeddingLayer<int64_t>>(cfg);
+  auto ctx = layer->create_execution_context(0, 0, nullptr, nullptr);
+
+  // One bag of all 8 rows (values 1..8), with non-uniform weights 1..8.
+  const std::vector<int64_t> keys{0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<int64_t> offsets{0, 8};
+  const std::vector<float> weights{1, 2, 3, 4, 5, 6, 7, 8};
+  for (const auto sparse : {SparseType_t::Fixed, SparseType_t::CSR}) {
+    for (const auto pooling : {PoolingType_t::Sum, PoolingType_t::Mean}) {
+      EmbeddingLayerBase::PoolingParams pp;
+      pp.pooling_type = pooling;
+      pp.sparse_type = sparse;
+      pp.fixed_hotness = 8;
+      pp.csr_offsets = offsets.data();
+      pp.num_csr_offsets = static_cast<int64_t>(offsets.size());
+      pp.weights = weights.data();
+      pp.weight_type = DataType_t::Float32;
+      pp.output_type = DataType_t::Float32;
+      std::vector<float> output(row_floats, 0.f);
+      layer->lookup(ctx, static_cast<int64_t>(keys.size()), keys.data(), output.data(), row_size,
+                    nullptr /*hitmask*/, &pp, nullptr /*hitrates*/);
+      ctx->wait();
+      const float expected = (pooling == PoolingType_t::Sum) ? 36.f : 4.5f;
+      for (const float v : output) {
+        ASSERT_FLOAT_EQ(v, expected) << "pooling " << static_cast<int>(pooling) << " sparse "
+                                     << static_cast<int>(sparse);
+      }
+    }
+  }
+}
 
 }  // namespace nve

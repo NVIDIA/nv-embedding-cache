@@ -24,6 +24,7 @@
 #include <string>
 #include <stdexcept>
 #include "common.hpp"
+#include "cuda_support.hpp"
 
 namespace nve {
 
@@ -165,6 +166,9 @@ void NumpyTensorFileFormat::load_header() {
     std::smatch match;
     NVE_CHECK_(std::regex_search(header_str, match, fortran_order_regex), "Incorrect file format");
     header_.fortran_order = match[1].str() == "True";
+    // load_batch() reads C-order rows; a column-major file would load columns as rows.
+    NVE_CHECK_(!header_.fortran_order || header_.shape.size() < 2,
+               "Fortran-order numpy arrays are not supported; save with np.ascontiguousarray()");
   }
 
   offset_ = stream_->tell();
@@ -215,7 +219,7 @@ const std::string& NumpyTensorFileFormat::get_descr() const {
 }
 
 bool NumpyTensorFileFormat::holds_rows_of(DataType_t dtype) const {
-  if (is_quant_rowwise(dtype)) {
+  if (is_quantized(dtype)) {
     return header_.dtype_size_in_bytes == 1;  // raw byte rows
   }
   switch (dtype) {
@@ -269,9 +273,11 @@ bool TensorFileFormat::verify_table_header(StreamWrapperBase& stream)
   stream.seek(0);
   uint32_t version_major, version_minor;
   MagicNumberType magic_number;
-  stream.read(&magic_number, sizeof(magic_number));
-  stream.read(&version_major, sizeof(version_major));
-  stream.read(&version_minor, sizeof(version_minor));
+  if (stream.read(&magic_number, sizeof(magic_number)) != sizeof(magic_number) ||
+      stream.read(&version_major, sizeof(version_major)) != sizeof(version_major) ||
+      stream.read(&version_minor, sizeof(version_minor)) != sizeof(version_minor)) {
+    return false;
+  }
   return magic_number == MAGIC_NUMBER && version_major == VERSION_MAJOR && version_minor == VERSION_MINOR;
 }
 
@@ -283,7 +289,18 @@ void TensorFileFormat::write_tensor_to_stream(StreamWrapperBase& stream, uint64_
   entry.offset = sz + sizeof(TableEntry) + stream.tell();
   entry.length = sz;
   stream.write(&entry, sizeof(TableEntry));
-  stream.write(tensor.data, sz);
+  if (pointer_memory_type(tensor.data) == cudaMemoryTypeDevice) {
+    // Streams only take host memory: copy device tensors out through a bounded host buffer.
+    std::vector<uint8_t> staging(std::min(sz, DEVICE_STAGING_BYTES));
+    const auto* src = static_cast<const uint8_t*>(tensor.data);
+    for (size_t done = 0; done < sz; done += staging.size()) {
+      const size_t n = std::min(staging.size(), sz - done);
+      NVE_CHECK_(cudaMemcpy(staging.data(), src + done, n, cudaMemcpyDefault));
+      stream.write(staging.data(), n);
+    }
+  } else {
+    stream.write(tensor.data, sz);
+  }
   stream.flush();
 }
 
@@ -299,15 +316,25 @@ void TensorFileFormat::load_tensor_from_stream(StreamWrapperBase& stream, uint64
     if (get_name_from_key(entry.key) == name)
     {
       NVE_CHECK_(entry.length == sz, "Incorrect tensor size");
-      size_t br = stream.read(tensor.data, entry.length);
-      NVE_CHECK_(br == entry.length, "Problem reading tensor");
-      break;
+      if (pointer_memory_type(tensor.data) == cudaMemoryTypeDevice) {
+        // Mirror of write_tensor_to_stream: read into a bounded host buffer, then copy up.
+        std::vector<uint8_t> staging(std::min<uint64_t>(sz, DEVICE_STAGING_BYTES));
+        auto* dst = static_cast<uint8_t*>(tensor.data);
+        for (uint64_t done = 0; done < sz; done += staging.size()) {
+          const size_t n = std::min<uint64_t>(staging.size(), sz - done);
+          NVE_CHECK_(stream.read(staging.data(), n) == n, "Problem reading tensor");
+          NVE_CHECK_(cudaMemcpy(dst + done, staging.data(), n, cudaMemcpyDefault));
+        }
+      } else {
+        size_t br = stream.read(tensor.data, entry.length);
+        NVE_CHECK_(br == entry.length, "Problem reading tensor");
+      }
+      return;
     }
-    else {
-      stream.seek(entry.offset);
-      bytes_read = stream.read(&entry, sizeof(TableEntry));
-    }
+    stream.seek(entry.offset);
+    bytes_read = stream.read(&entry, sizeof(TableEntry));
   }
+  NVE_THROW_("Tensor ", name, " not found in stream");
 }
 
 TensorFileFormat::TableKey TensorFileFormat::get_key(uint64_t name, const TensorWrapper& tensor) const

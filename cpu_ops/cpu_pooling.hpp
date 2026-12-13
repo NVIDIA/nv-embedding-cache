@@ -55,6 +55,8 @@ inline __half pooling_from_float<__half>(float v) {
  * Bags are defined by the sparse layout:
  *   - Fixed: each bag is `fixed_hotness` consecutive keys (num_bags = num_keys/hotness).
  *   - CSR:   bag b spans keys [offsets[b], offsets[b+1]); offsets has num_bags+1 entries.
+ *            Each bag is clamped to [0, min(offsets[num_bags], num_keys)]; a decreasing bag
+ *            pools to zeros.
  * Accumulation is performed in float regardless of in/out type for numerical
  * stability (notably for fp16), then cast to the output type.
  *
@@ -76,6 +78,7 @@ void cpu_kernel_pooling(thread_pool_ptr_t thread_pool,
                         const SparseType_t sparse_type,
                         const int64_t fixed_hotness,    // Fixed only
                         const OffsetT* offsets,         // CSR only (num_bags+1 entries)
+                        const int64_t num_keys,         // gathered input rows
                         const PoolingType_t pooling_type,
                         const WeightT* weights,         // per-key weights or nullptr
                         const int64_t num_workers) {
@@ -86,6 +89,12 @@ void cpu_kernel_pooling(thread_pool_ptr_t thread_pool,
   const int64_t workers = std::max<int64_t>(1, num_workers);
   const int64_t bags_per_task = std::max<int64_t>(1, ceil_div(num_bags, workers));
   const int64_t num_tasks = ceil_div(num_bags, bags_per_task);
+  // CSR bags are clamped to [0, min(offsets[num_bags], num_keys)]: a decreasing bag is empty and an
+  // overlong one is truncated, so malformed offsets never index past the gathered rows.
+  const int64_t csr_end =
+      (sparse_type == SparseType_t::CSR)
+          ? std::clamp<int64_t>(static_cast<int64_t>(offsets[num_bags]), 0, num_keys)
+          : 0;
 
   const auto pool_task = [=](const int64_t task_idx) {
     const int64_t bag_start = task_idx * bags_per_task;
@@ -105,8 +114,8 @@ void cpu_kernel_pooling(thread_pool_ptr_t thread_pool,
         start_key = bag * fixed_hotness;
         end_key = start_key + fixed_hotness;
       } else {  // CSR
-        start_key = offsets[bag];
-        end_key = offsets[bag + 1];
+        start_key = std::clamp<int64_t>(static_cast<int64_t>(offsets[bag]), 0, csr_end);
+        end_key = std::min<int64_t>(static_cast<int64_t>(offsets[bag + 1]), csr_end);
       }
       const int64_t count = end_key - start_key;
 
@@ -174,6 +183,7 @@ void cpu_kernel_pooling_quant(thread_pool_ptr_t thread_pool,
                               const SparseType_t sparse_type,
                               const int64_t fixed_hotness,    // Fixed only
                               const OffsetT* offsets,         // CSR only (num_bags+1 entries)
+                              const int64_t num_keys,         // gathered input rows
                               const PoolingType_t pooling_type,
                               const WeightT* weights,         // per-key weights or nullptr
                               const int64_t num_workers) {
@@ -184,6 +194,12 @@ void cpu_kernel_pooling_quant(thread_pool_ptr_t thread_pool,
   const int64_t workers = std::max<int64_t>(1, num_workers);
   const int64_t bags_per_task = std::max<int64_t>(1, ceil_div(num_bags, workers));
   const int64_t num_tasks = ceil_div(num_bags, bags_per_task);
+  // CSR bags are clamped to [0, min(offsets[num_bags], num_keys)]: a decreasing bag is empty and an
+  // overlong one is truncated, so malformed offsets never index past the gathered rows.
+  const int64_t csr_end =
+      (sparse_type == SparseType_t::CSR)
+          ? std::clamp<int64_t>(static_cast<int64_t>(offsets[num_bags]), 0, num_keys)
+          : 0;
 
   const auto pool_task = [=](const int64_t task_idx) {
     const int64_t bag_start = task_idx * bags_per_task;
@@ -199,8 +215,8 @@ void cpu_kernel_pooling_quant(thread_pool_ptr_t thread_pool,
         start_key = bag * fixed_hotness;
         end_key = start_key + fixed_hotness;
       } else {  // CSR
-        start_key = offsets[bag];
-        end_key = offsets[bag + 1];
+        start_key = std::clamp<int64_t>(static_cast<int64_t>(offsets[bag]), 0, csr_end);
+        end_key = std::min<int64_t>(static_cast<int64_t>(offsets[bag + 1]), csr_end);
       }
       const int64_t count = end_key - start_key;
 
@@ -451,6 +467,7 @@ void cpu_kernel_pooling_dispatch_weight(thread_pool_ptr_t thread_pool, const int
                                         const int64_t input_stride, int8_t* output,
                                         const int64_t output_stride, const SparseType_t sparse_type,
                                         const int64_t fixed_hotness, const OffsetT* offsets,
+                                        const int64_t num_keys,
                                         const PoolingType_t pooling_type, const void* weights,
                                         const DataType_t weight_type, const int64_t num_workers) {
   const bool weighted = is_weighted_pooling(pooling_type);
@@ -458,7 +475,8 @@ void cpu_kernel_pooling_dispatch_weight(thread_pool_ptr_t thread_pool, const int
     // Weight type is irrelevant; pick float as a placeholder (weights unused).
     cpu_kernel_pooling<InT, OutT, float, OffsetT>(std::move(thread_pool), num_bags, row_width, input,
                                          input_stride, output, output_stride, sparse_type,
-                                         fixed_hotness, offsets, pooling_type, nullptr, num_workers);
+                                         fixed_hotness, offsets,
+                                         num_keys, pooling_type, nullptr, num_workers);
     return;
   }
   NVE_CHECK_(weights != nullptr, "Weights must be provided for weighted pooling");
@@ -466,13 +484,13 @@ void cpu_kernel_pooling_dispatch_weight(thread_pool_ptr_t thread_pool, const int
     case DataType_t::Float32:
       cpu_kernel_pooling<InT, OutT, float, OffsetT>(std::move(thread_pool), num_bags, row_width, input,
                                            input_stride, output, output_stride, sparse_type,
-                                           fixed_hotness, offsets, pooling_type,
+                                           fixed_hotness, offsets, num_keys, pooling_type,
                                            reinterpret_cast<const float*>(weights), num_workers);
       break;
     case DataType_t::Float16:
       cpu_kernel_pooling<InT, OutT, __half, OffsetT>(std::move(thread_pool), num_bags, row_width, input,
                                             input_stride, output, output_stride, sparse_type,
-                                            fixed_hotness, offsets, pooling_type,
+                                            fixed_hotness, offsets, num_keys, pooling_type,
                                             reinterpret_cast<const __half*>(weights), num_workers);
       break;
     default:
@@ -487,6 +505,7 @@ void cpu_kernel_pooling_dispatch_out(thread_pool_ptr_t thread_pool, const int64_
                                      const int64_t input_stride, int8_t* output,
                                      const int64_t output_stride, const SparseType_t sparse_type,
                                      const int64_t fixed_hotness, const OffsetT* offsets,
+                                     const int64_t num_keys,
                                      const PoolingType_t pooling_type, const void* weights,
                                      const DataType_t weight_type, const DataType_t out_type,
                                      const int64_t num_workers) {
@@ -494,12 +513,14 @@ void cpu_kernel_pooling_dispatch_out(thread_pool_ptr_t thread_pool, const int64_
     case DataType_t::Float32:
       cpu_kernel_pooling_dispatch_weight<InT, float, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, num_workers);
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, num_workers);
       break;
     case DataType_t::Float16:
       cpu_kernel_pooling_dispatch_weight<InT, __half, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, num_workers);
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, num_workers);
       break;
     default:
       NVE_THROW_("Unsupported pooling output type ", out_type);
@@ -512,13 +533,14 @@ void cpu_kernel_pooling_quant_dispatch_weight(
     thread_pool_ptr_t thread_pool, const int64_t num_bags, const int64_t row_width,
     const int8_t* input, const int64_t input_stride, int8_t* output, const int64_t output_stride,
     const SparseType_t sparse_type, const int64_t fixed_hotness, const OffsetT* offsets,
+    const int64_t num_keys,
     const PoolingType_t pooling_type, const void* weights, const DataType_t weight_type,
     const int64_t num_workers) {
   const bool weighted = is_weighted_pooling(pooling_type);
   if (!weighted) {
     cpu_kernel_pooling_quant<BaseT, QScaleT, HasOffset, OutT, float, OffsetT>(
         std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-        sparse_type, fixed_hotness, offsets, pooling_type, nullptr, num_workers);
+        sparse_type, fixed_hotness, offsets, num_keys, pooling_type, nullptr, num_workers);
     return;
   }
   NVE_CHECK_(weights != nullptr, "Weights must be provided for weighted pooling");
@@ -526,13 +548,13 @@ void cpu_kernel_pooling_quant_dispatch_weight(
     case DataType_t::Float32:
       cpu_kernel_pooling_quant<BaseT, QScaleT, HasOffset, OutT, float, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type,
+          sparse_type, fixed_hotness, offsets, num_keys, pooling_type,
           reinterpret_cast<const float*>(weights), num_workers);
       break;
     case DataType_t::Float16:
       cpu_kernel_pooling_quant<BaseT, QScaleT, HasOffset, OutT, __half, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type,
+          sparse_type, fixed_hotness, offsets, num_keys, pooling_type,
           reinterpret_cast<const __half*>(weights), num_workers);
       break;
     default:
@@ -546,18 +568,21 @@ void cpu_kernel_pooling_quant_dispatch_out(
     thread_pool_ptr_t thread_pool, const int64_t num_bags, const int64_t row_width,
     const int8_t* input, const int64_t input_stride, int8_t* output, const int64_t output_stride,
     const SparseType_t sparse_type, const int64_t fixed_hotness, const OffsetT* offsets,
+    const int64_t num_keys,
     const PoolingType_t pooling_type, const void* weights, const DataType_t weight_type,
     const DataType_t out_type, const int64_t num_workers) {
   switch (out_type) {
     case DataType_t::Float32:
       cpu_kernel_pooling_quant_dispatch_weight<BaseT, QScaleT, HasOffset, float, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, num_workers);
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, num_workers);
       break;
     case DataType_t::Float16:
       cpu_kernel_pooling_quant_dispatch_weight<BaseT, QScaleT, HasOffset, __half, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, num_workers);
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, num_workers);
       break;
     default:
       NVE_THROW_("Unsupported pooling output type ", out_type);
@@ -575,8 +600,10 @@ void cpu_kernel_pooling_quant_dispatch_out(
  *
  * For PoolingType_t::Concatenate the output has `total_keys` rows (one per input key,
  * no per-bag reduction). `total_keys` is derived from the sparse layout: for Fixed it
- * is `num_bags * fixed_hotness`; for CSR it is `offsets[num_bags]`. The output buffer
- * must be sized for at least `total_keys * output_stride` bytes.
+ * is `num_bags * fixed_hotness`; for CSR it is `offsets[num_bags]` clamped to
+ * [0, num_keys]. The output buffer must be sized for at least `total_keys * output_stride` bytes.
+ *
+ * `num_keys` is the number of gathered input rows; CSR offsets are never read past it.
  */
 template <typename OffsetT>
 void cpu_kernel_pooling_dispatch(thread_pool_ptr_t thread_pool, const int64_t num_bags,
@@ -584,15 +611,17 @@ void cpu_kernel_pooling_dispatch(thread_pool_ptr_t thread_pool, const int64_t nu
                                  const int64_t input_stride, int8_t* output,
                                  const int64_t output_stride, const SparseType_t sparse_type,
                                  const int64_t fixed_hotness, const OffsetT* offsets,
+                                 const int64_t num_keys,
                                  const PoolingType_t pooling_type, const void* weights,
                                  const DataType_t weight_type, const DataType_t in_type,
                                  const DataType_t out_type, const int64_t num_workers) {
   static_assert(std::is_same_v<OffsetT, int32_t> || std::is_same_v<OffsetT, int64_t>,
                 "cpu_kernel_pooling_dispatch: OffsetT must be int32_t or int64_t");
   if (pooling_type == PoolingType_t::Concatenate) {
-    const int64_t total_rows = (sparse_type == SparseType_t::Fixed)
-                                   ? num_bags * fixed_hotness
-                                   : static_cast<int64_t>(offsets[num_bags]);
+    const int64_t total_rows =
+        (sparse_type == SparseType_t::Fixed)
+            ? num_bags * fixed_hotness
+            : std::clamp<int64_t>(static_cast<int64_t>(offsets[num_bags]), 0, num_keys);
     cpu_kernel_concatenate_dispatch(std::move(thread_pool), total_rows, row_width, input,
                                     input_stride, output, output_stride, in_type, out_type,
                                     num_workers);
@@ -602,37 +631,43 @@ void cpu_kernel_pooling_dispatch(thread_pool_ptr_t thread_pool, const int64_t nu
     case DataType_t::Float32:
       cpu_kernel_pooling_dispatch_out<float, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     case DataType_t::Float16:
       cpu_kernel_pooling_dispatch_out<__half, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     case DataType_t::QInt8RowwiseF32:
       cpu_kernel_pooling_quant_dispatch_out<int8_t, float, /*HasOffset=*/false, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     case DataType_t::QInt8RowwiseF16:
       cpu_kernel_pooling_quant_dispatch_out<int8_t, __half, /*HasOffset=*/false, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     case DataType_t::QUint8RowwiseF32:
       cpu_kernel_pooling_quant_dispatch_out<uint8_t, float, /*HasOffset=*/true, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     case DataType_t::QUint8RowwiseF16:
       cpu_kernel_pooling_quant_dispatch_out<uint8_t, __half, /*HasOffset=*/true, OffsetT>(
           std::move(thread_pool), num_bags, row_width, input, input_stride, output, output_stride,
-          sparse_type, fixed_hotness, offsets, pooling_type, weights, weight_type, out_type,
+          sparse_type, fixed_hotness, offsets,
+          num_keys, pooling_type, weights, weight_type, out_type,
           num_workers);
       break;
     default:

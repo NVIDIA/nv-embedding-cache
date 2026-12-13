@@ -79,6 +79,7 @@ Benchmarking scripts are available in [benchmarks/](benchmarks/). See instructio
 
 ## Blogs/Citations
 
+* https://eng.snap.com/pytorch
 * https://developer.nvidia.com/blog/deploying-an-hstu-generative-recommender-with-nvidia-dynamo-triton/
 * https://developer.nvidia.com/blog/how-generative-recommenders-are-redefining-recsys-at-scale/
 * https://developer.nvidia.com/blog/nvidia-platform-delivers-lowest-token-cost-enabled-by-extreme-co-design/

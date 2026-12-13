@@ -55,6 +55,8 @@ struct DeduperHarness {
   }
 
   void Run(uint64_t n, int end_bit = sizeof(IndexT) * 8) {
+    // Poison offsets so entries dedup leaves unwritten are caught.
+    CHECK_CUDA_ERROR(cudaMemsetAsync(offsets.pd, 0xFF, offsets.size_, stream));
     deduper.dedup(keys.pd, n, unique_out.pd, counts_out.pd,
                   (MAX_RUN_SIZE == -1) ? nullptr : loc_map_out.pd, h_num_runs_out,
                   inverse_buffer.pd, offsets.pd, stream, end_bit);
@@ -95,6 +97,8 @@ void VerifyRoundTrip(DeduperHarness<IndexT, -1>& h, const std::vector<IndexT>& o
     const IndexT key = h.unique_out.ph[i];
     const IndexT count = h.counts_out.ph[i];
     const IndexT offset = h.offsets.ph[i];
+    // Consumers (e.g. GradientDedup) derive counts from consecutive offsets.
+    EXPECT_EQ(h.offsets.ph[i + 1] - offset, count) << "unique key #" << i;
     for (IndexT j = 0; j < count; j++) {
       const IndexT orig_idx = h.inverse_buffer.ph[offset + j];
       ASSERT_GE(orig_idx, 0);
@@ -130,14 +134,55 @@ void RunAllUniqueTest() {
   EXPECT_EQ(h.h_num_runs_out[0], static_cast<IndexT>(num_keys));
   VerifyRoundTrip(h, ref_keys);
 
-  // Ascending unique keys sort to themselves, so offsets[i] == i exactly.
-  for (uint64_t i = 0; i < num_keys; i++) {
+  // Ascending unique keys sort to themselves, so offsets[i] == i exactly,
+  // including the end offset offsets[num_keys] that the scan does not cover.
+  for (uint64_t i = 0; i <= num_keys; i++) {
     EXPECT_EQ(h.offsets.ph[i], static_cast<IndexT>(i));
+  }
+  for (uint64_t i = 0; i < num_keys; i++) {
     EXPECT_EQ(h.counts_out.ph[i], static_cast<IndexT>(1));
   }
 }
 TEST(DeduperAllUnique, Int32) { RunAllUniqueTest<int32_t>(); }
 TEST(DeduperAllUnique, Int64) { RunAllUniqueTest<int64_t>(); }
+
+// ---------------------------------------------------------------------------------
+// All-unique keys fed into DedupGradients: GradientDedup reads offsets[num_unique]
+// for the last run's count, so each unique gradient must equal its single source row.
+// ---------------------------------------------------------------------------------
+template <typename IndexT>
+void RunAllUniqueGradDedupTest() {
+  constexpr uint64_t num_keys = 1000;
+  constexpr uint32_t width = 16;
+  DeduperHarness<IndexT, -1> h(num_keys);
+  TestBuffer<float> grads(num_keys * width * sizeof(float));
+  TestBuffer<float> unique_grads(num_keys * width * sizeof(float));
+  // Reversed keys so dedup actually permutes rows.
+  for (uint64_t i = 0; i < num_keys; i++) {
+    h.keys.ph[i] = static_cast<IndexT>(num_keys - 1 - i);
+    for (uint32_t j = 0; j < width; j++) grads.ph[i * width + j] = static_cast<float>(i * width + j);
+  }
+  h.keys.HtoD(h.stream);
+  grads.HtoD(h.stream);
+  h.Run(num_keys);
+  ASSERT_EQ(h.h_num_runs_out[0], static_cast<IndexT>(num_keys));
+
+  DedupGradients<IndexT>(grads.pd, unique_grads.pd, nve::DataType_t::Float32, h.unique_out.pd,
+                          nullptr, h.offsets.pd, h.inverse_buffer.pd, width * sizeof(float),
+                          h.h_num_runs_out, h.stream);
+  unique_grads.DtoH(h.stream);
+  CHECK_CUDA_ERROR(cudaStreamSynchronize(h.stream));
+
+  // unique key k came from row num_keys - 1 - k.
+  for (uint64_t k = 0; k < num_keys; k++) {
+    const uint64_t src_row = num_keys - 1 - k;
+    for (uint32_t j = 0; j < width; j++) {
+      ASSERT_EQ(unique_grads.ph[k * width + j], grads.ph[src_row * width + j]) << "unique key #" << k;
+    }
+  }
+}
+TEST(DeduperAllUniqueGradDedup, Int32) { RunAllUniqueGradDedupTest<int32_t>(); }
+TEST(DeduperAllUniqueGradDedup, Int64) { RunAllUniqueGradDedupTest<int64_t>(); }
 
 // ---------------------------------------------------------------------------------
 // All-identical keys (single run): one unique key, counts_out[0] == num_keys.

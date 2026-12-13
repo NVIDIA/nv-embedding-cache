@@ -163,7 +163,8 @@ TEST(LayerConfigOverridesTest, KnobsAreValidatedAgainstLayerType) {
         {"max_modify_size", {"LinearUVM", "Hierarchical"}},
         {"default_row_index", {"LinearUVM", "GPULayer"}},
         {"default_embedding", {"Hierarchical", "HostLayer"}},
-        {"disable_threadpool", {"HostLayer"}}
+        {"disable_threadpool", {"HostLayer"}},
+        {"bounds_check_mode", {"LinearUVM", "Hierarchical", "GPULayer", "HostLayer"}}
     };
     json patches = EmbedLayerConfig{};
     patches["gpu_cache_size"] = 0;
@@ -223,6 +224,23 @@ TEST(LayerConfigOverridesTest, HostThreadpoolOverridePrecedence) {
     const auto result = apply_layer_config_overrides(metadata, overrides);
     EXPECT_TRUE(result[0]["config"].get<EmbedLayerConfig>().disable_threadpool);
     EXPECT_FALSE(result[1]["config"].get<EmbedLayerConfig>().disable_threadpool);
+}
+
+TEST(LayerConfigOverridesTest, BoundsCheckModeOverride) {
+    const auto metadata = json::array({layer("user", "GPULayer"), layer("item", "HostLayer")});
+    LayerConfigOverrides overrides;
+    overrides.defaults = {{"config", {{"bounds_check_mode", "fatal"}}}};
+    overrides.per_layer["item"] = {{"config", {{"bounds_check_mode", "warning"}}}};
+    const auto result = apply_layer_config_overrides(metadata, overrides);
+    EXPECT_EQ(result[0]["config"].get<EmbedLayerConfig>().bounds_check_mode, "fatal");
+    EXPECT_EQ(result[1]["config"].get<EmbedLayerConfig>().bounds_check_mode, "warning");
+
+    // Wrong type and unknown values are rejected before any layer is built.
+    overrides = {};
+    overrides.defaults = {{"config", {{"bounds_check_mode", 1}}}};
+    EXPECT_THROW(apply_layer_config_overrides(metadata, overrides), nve::Exception);
+    overrides.defaults = {{"config", {{"bounds_check_mode", "ignore"}}}};
+    EXPECT_THROW(apply_layer_config_overrides(metadata, overrides), nve::Exception);
 }
 
 }  // namespace

@@ -80,41 +80,6 @@ static __device__ inline uint64_t embed_cache_get_address(IndexT lane_idx, const
 }
 
 template<typename IndexT>
-class AddressFunctor<IndexT, typename EmbedCacheSA<IndexT, uint16_t>::CacheData>
-{
-public:
-    static __device__ inline uint64_t get_address(IndexT lane_idx, const int8_t* table, uint32_t curr_table, const typename EmbedCacheSA<IndexT, uint16_t>::CacheData data)
-    {
-        uint32_t cache_offset = curr_table * data.num_sets * EmbedCacheSA<IndexT, uint16_t>::NUM_WAYS;
-        uint32_t set_idx = embed_cache_hash_set_idx(lane_idx, data.num_sets);
-        uint4 ways_vec = *(uint4*)(data.tags_ptr + (cache_offset + set_idx * EmbedCacheSA<IndexT, uint16_t>::NUM_WAYS) * sizeof(uint16_t));
-        uint16_t* ways = (uint16_t*)(&ways_vec);
-        uint32_t out = 0;
-        for (uint32_t i = 0; i < EmbedCacheSA<IndexT, uint16_t>::NUM_WAYS; i++)
-        {
-            uint32_t way = ways[i];
-            uint32_t key = embed_cache_construct_key<uint32_t>(way, set_idx, data.num_sets);
-            uint32_t b = key == lane_idx;
-            out |= (b << i); 
-        }
-        uint32_t way = __ffs(out) - 1;
-        uint64_t lane_ptr = (out == 0) ? 
-                           ((table == nullptr) ? 0 : ((uint64_t)table + (lane_idx)*(uint64_t)data.row_size_in_bytes)) : 
-            (uint64_t)data.cache_ptr + (cache_offset + set_idx * EmbedCacheSA<IndexT, uint16_t>::NUM_WAYS + way)*(uint64_t)data.row_size_in_bytes;
-
-        if (out == 0 && data.count_misses)
-        {
-            atomicAdd((unsigned long long*)data.misses, 1llu);
-        }
-
-        return lane_ptr;
-    }
-};
-
-
-
-
-template<typename IndexT>
 class AddressFunctor<IndexT, typename EmbedCacheSA<IndexT, uint32_t>::CacheData>
 {
 public:
@@ -154,12 +119,20 @@ public:
     }
 };
 
-template<typename IndexT, typename TagT, typename DataType>
+template<typename IndexT, typename TagT>
 __global__ void mem_update_kernel(typename EmbedCacheSA<IndexT, TagT>::ModifyList* list, uint32_t sz)
 {
     if (blockIdx.x < list->num_entries) {
         typename EmbedCacheSA<IndexT, TagT>::ModifyEntry e = list->entries[blockIdx.x];
-        memcpy_warp<32, DataType>(e.dst, e.src, sz);
+        // Sources are caller rows at any stride: use the widest copy both pointers and sz allow.
+        const auto align = reinterpret_cast<uintptr_t>(e.src) | reinterpret_cast<uintptr_t>(e.dst) | sz;
+        if (align % sizeof(uint4) == 0) {
+            memcpy_warp<32, uint4>(e.dst, e.src, sz);
+        } else if (align % sizeof(uint32_t) == 0) {
+            memcpy_warp<32, uint32_t>(e.dst, e.src, sz);
+        } else {
+            memcpy_warp<32, int8_t>(e.dst, e.src, sz);
+        }
     }
 }
 
@@ -516,18 +489,7 @@ cudaError_t call_mem_update_kernel(typename EmbedCacheSA<IndexT, TagT>::ModifyLi
 {
     dim3 grid_size(num_entries,1);
     dim3 block_size(32, 1); 
-    if (row_size_in_bytes % sizeof(uint4) == 0)
-    {
-        mem_update_kernel<IndexT, TagT, uint4><<<grid_size, block_size, 0, stream>>>(list, row_size_in_bytes);
-    }
-    else if (row_size_in_bytes % sizeof(uint32_t) == 0)
-    {
-        mem_update_kernel<IndexT, TagT, uint32_t><<<grid_size, block_size, 0, stream>>>(list, row_size_in_bytes);
-    }
-    else
-    {
-        mem_update_kernel<IndexT, TagT, int8_t><<<grid_size, block_size, 0, stream>>>(list, row_size_in_bytes);
-    }
+    mem_update_kernel<IndexT, TagT><<<grid_size, block_size, 0, stream>>>(list, row_size_in_bytes);
     return cudaGetLastError();
 }
 
@@ -607,15 +569,16 @@ cudaError_t call_cache_query(const IndexT* d_keys, const size_t len,
     const uint32_t n_block = static_cast<uint32_t>(len / block_size + std::min(len % block_size, (size_t)1));
     dim3 grid_dims(n_block);
     dim3 block_dims(block_size);
-    if (data.row_size_in_bytes % (sizeof(uint4)*32) == 0)
+    // Output rows start at multiples of stride, so the vector width must divide both.
+    if (data.row_size_in_bytes % (sizeof(uint4)*32) == 0 && stride % sizeof(uint4) == 0)
     {
         query<IndexT, TagT, 32, uint4><<<grid_dims, block_dims, 0, stream>>>(d_keys, len, d_values, d_missing_index, d_missing_keys, d_missing_len, data, curr_table, stride);
     }
-    else if (data.row_size_in_bytes % (sizeof(uint32_t)*32) == 0)
+    else if (data.row_size_in_bytes % (sizeof(uint32_t)*32) == 0 && stride % sizeof(uint32_t) == 0)
     {
         query<IndexT, TagT, 32, uint32_t><<<grid_dims, block_dims, 0, stream>>>(d_keys, len, d_values, d_missing_index, d_missing_keys, d_missing_len, data, curr_table, stride);
     }
-    else if (data.row_size_in_bytes % (sizeof(uint4)*4) == 0)
+    else if (data.row_size_in_bytes % (sizeof(uint4)*4) == 0 && stride % sizeof(uint4) == 0)
     {
         query<IndexT, TagT, 4, uint4><<<grid_dims, block_dims, 0, stream>>>(d_keys, len, d_values, d_missing_index, d_missing_keys, d_missing_len, data, curr_table, stride);
     }
@@ -638,11 +601,11 @@ cudaError_t call_cache_query_hit_mask(const IndexT* d_keys, const size_t len,
     const uint32_t n_block = static_cast<uint32_t>(len / block_size + std::min(len % block_size, (size_t)1));
     dim3 grid_dims(n_block);
     dim3 block_dims(blockX, blockY);
-    if (data.row_size_in_bytes % sizeof(uint4) == 0)
+    if (data.row_size_in_bytes % sizeof(uint4) == 0 && stride % sizeof(uint4) == 0)
     {
         query<IndexT, TagT, 32, uint4><<<grid_dims, block_dims, 0, stream>>>(d_keys, len, d_values, d_hit_mask, data, curr_table, stride);
     }
-    else if (data.row_size_in_bytes % sizeof(uint32_t) == 0)
+    else if (data.row_size_in_bytes % sizeof(uint32_t) == 0 && stride % sizeof(uint32_t) == 0)
     {
         query<IndexT, TagT, 32, uint32_t><<<grid_dims, block_dims, 0, stream>>>(d_keys, len, d_values, d_hit_mask, data, curr_table, stride);
     }
@@ -841,6 +804,7 @@ __global__ void find(const int8_t* uvm,
                             FindOutput* out_buff,
                             const IndexT* indices,
                             size_t num_idx,
+                            size_t stride,
                             typename EmbedCacheSA<IndexT, TagT>::CacheData data)
 {
     uint32_t tid_batch = blockIdx.x * 32 * BLOC_Y + threadIdx.y * 32;
@@ -874,7 +838,7 @@ __global__ void find(const int8_t* uvm,
             out.src_ptr = (uint64_t)(data.cache_ptr + (cache_offset + set_idx * EmbedCacheSA<IndexT, TagT>::NUM_WAYS + way)*(uint64_t)data.row_size_in_bytes); 
             miss_buff[tid] = get_sort_key<IndexT, SortKeyType>(lane_idx, true);
         }
-        out.dst_ptr = (uint64_t)(dst + tid * (uint64_t)data.row_size_in_bytes);
+        out.dst_ptr = (uint64_t)(dst + tid * (uint64_t)stride);
         out_buff[tid] = out;
     }
     
@@ -970,12 +934,13 @@ cudaError_t call_sort_gather( const int8_t* uvm,
                     int8_t* aux_buf,
                     size_t& aux_buf_bytes,
                     size_t num_keys,
-                    size_t row_size_in_bytes,
+                    size_t stride,
                     int64_t block_size,
                     typename EmbedCacheSA<IndexT, TagT>::CacheData data,
                     cudaStream_t stream)
 {
     using SortKeyType = IndexT;
+    const size_t row_size_in_bytes = data.row_size_in_bytes;
     cudaError_t err = cudaSuccess;
     SortKeyType* sort_key_buf = nullptr;
     FindOutput* find_buf = nullptr;
@@ -1016,6 +981,7 @@ cudaError_t call_sort_gather( const int8_t* uvm,
                             find_buf,
                             keys,
                             num_keys,
+                            stride,
                             data);
     err = cudaGetLastError();
     if (err != cudaSuccess)
@@ -1037,13 +1003,13 @@ cudaError_t call_sort_gather( const int8_t* uvm,
     auto num_keys_per_block_gather = num_keys_per_y*block_y;
     constexpr auto unroll = 8;
     dim3 gridDims2(static_cast<uint32_t>((num_keys + num_keys_per_block_gather - 1)/num_keys_per_block_gather));
-    if (row_size_in_bytes % 16 == 0)
+    // Output rows start at multiples of stride, so the vector width must divide both.
+    if (row_size_in_bytes % 16 == 0 && stride % 16 == 0)
     {
-        
         gather<IndexT, uint4, block_y, unroll, 32><<<gridDims2, blockDims2, 0, stream>>>(find_sorted_buf, num_keys, num_keys_per_y, static_cast<uint32_t>(row_size_in_bytes));
         return cudaGetLastError();
     }
-    else if (row_size_in_bytes % 4 == 0)
+    else if (row_size_in_bytes % 4 == 0 && stride % 4 == 0)
     {
         gather<IndexT, uint, block_y, unroll, 32><<<gridDims2, blockDims2, 0, stream>>>(find_sorted_buf, num_keys, num_keys_per_y, static_cast<uint32_t>(row_size_in_bytes));
         return cudaGetLastError();

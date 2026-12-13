@@ -28,6 +28,8 @@
  *                [+ remote tier (rocksdb|linear_file|redis)]. With a remote tier the host tier is a
  *                cache sized by --host_load_factor, otherwise it holds the whole table.
  *                --load_factor 0 drops the GPU cache: the layer then runs on the host tiers alone.
+ *   host         HostEmbeddingLayer over a LinearHostTable, the whole table in a HostMemBlock (host memory).
+ *                No GPU tier: keys and output stay in host memory. Runs without a CUDA driver / device.
  * The latency phase draws fresh keys by default (--latency_keys): replaying the throughput phase's keys
  * would find them already auto-inserted into every cache tier.
  * Keys stay in [0, num_table_rows) for every configuration. Table files and RocksDB directories
@@ -46,12 +48,15 @@
 #include <bit_ops.hpp>
 #include <buffer_wrapper.hpp>
 #include <common.hpp>
+#include <cuda_ops/cuda_common.h>
 #include <embedding_layer.hpp>
 #include <gpu_embedding_layer.hpp>
 #include <gpu_table.hpp>
 #include <hierarchical_embedding_layer.hpp>
+#include <host_embedding_layer.hpp>
 #include <insert_heuristic.hpp>
 #include <linear_embedding_layer.hpp>
+#include <linear_host_table.hpp>
 #include <logging.hpp>
 #include <memblock.hpp>
 #include <plugin/plugin_loader.hpp>
@@ -97,7 +102,7 @@ constexpr uint64_t kDumpMagic = 0x3150'4D55'4445'564EULL;  // "NVEDUMP1"
 // Configuration
 // ---------------------------------------------------------------------------------------------
 struct RunConfig {
-  std::string layer;         // gpu | linear_uvm | hierarchical
+  std::string layer;         // gpu | linear_uvm | hierarchical | host
   std::string host_table;    // hierarchical tier 2: nvhm | rocksdb | linear_file | redis
   std::string remote_table;  // hierarchical tier 3: none | rocksdb | linear_file | redis
   std::string data_type;     // float32 | float16
@@ -127,6 +132,10 @@ struct RunConfig {
   bool clear;
   int device;
   int64_t threadpool_workers;
+  bool disable_threadpool;   // host layer: look up on the calling thread
+  int64_t task_size_threshold;  // host layer: keys per thread pool task, 0 = library default
+  std::string host_buffers;  // lookup keys / output in host memory: pinned | pageable
+  bool use_cuda;             // false only for the host layer on a system without a CUDA driver / device
   uint64_t seed;
   std::string log_level;
   std::string tag;
@@ -164,10 +173,11 @@ struct RunConfig {
   int64_t host_cache_rows() const { return static_cast<int64_t>(static_cast<double>(num_rows) * host_load_factor); }
   bool has_remote() const { return remote_table != "none"; }
   bool uses_linear_file() const { return layer == "hierarchical" && (host_table == "linear_file" || remote_table == "linear_file"); }
-  // A hierarchical layer without a GPU cache runs entirely on host tables.
-  bool has_gpu_tier() const { return layer != "hierarchical" || load_factor > 0.0; }
+  // The host layer, and a hierarchical layer without a GPU cache, run entirely on host tables.
+  bool has_gpu_tier() const { return layer != "host" && (layer != "hierarchical" || load_factor > 0.0); }
   bool dumps_tables() const { return layer == "hierarchical" && !dump_hier.empty(); }
   bool loads_tables() const { return layer == "hierarchical" && !load_hier.empty(); }
+  bool is_host_layer() const { return layer == "host"; }
   std::string table_file() const {
     if (!file_path.empty()) return per_layer_path(file_path);
     return per_layer_path(file_dir + "/nve_table_" + std::to_string(num_rows) + "x" + std::to_string(embedding_dim) +
@@ -283,11 +293,32 @@ class Barrier final {
 };
 
 // Owning pinned host / device buffers.
+// PinnedBuffer serves the GPU-only paths (hierarchical prefill, dump / load, warmup inserts).
 struct PinnedBuffer {
   explicit PinnedBuffer(size_t bytes) { NVE_CHECK_(cudaMallocHost(&ptr, bytes)); }
   ~PinnedBuffer() { cudaFreeHost(ptr); }
   NVE_PREVENT_COPY_AND_MOVE_(PinnedBuffer);
   void* ptr{nullptr};
+};
+// Lookup keys / output in host memory: pinned, or pageable (touched up front so lookups take no page faults).
+struct HostBuffer {
+  HostBuffer(size_t bytes, bool pinned) : pinned_(pinned) {
+    if (pinned_) {
+      NVE_CHECK_(cudaMallocHost(&ptr, bytes));
+    } else {
+      ptr = std::malloc(bytes);
+      NVE_CHECK_(ptr != nullptr, "malloc of ", bytes, " bytes failed");
+      std::memset(ptr, 0, bytes);
+    }
+  }
+  ~HostBuffer() {
+    if (pinned_) cudaFreeHost(ptr); else std::free(ptr);
+  }
+  NVE_PREVENT_COPY_AND_MOVE_(HostBuffer);
+  void* ptr{nullptr};
+
+ private:
+  const bool pinned_;
 };
 struct DeviceBuffer {
   explicit DeviceBuffer(size_t bytes) { NVE_CHECK_(cudaMalloc(&ptr, bytes)); }
@@ -433,7 +464,7 @@ double ensure_table_file(const std::string& path, int64_t num_rows, int64_t row_
 // ---------------------------------------------------------------------------------------------
 struct LayerBundle {
   std::shared_ptr<nve::EmbeddingLayerBase> layer;
-  std::shared_ptr<nve::MemBlock> table_block;  // gpu / linear_uvm: the dense table
+  std::shared_ptr<nve::MemBlock> table_block;  // gpu / linear_uvm / host: the dense table
   std::vector<nve::table_ptr_t> tables;        // hierarchical: the layer's tables, for direct table access
   std::vector<std::string> tier_names;         // one per layer table, e.g. {"gpu", "nvhm", "rocksdb"}
   std::vector<int64_t> prefill_tables;         // table ids that hold the whole table and need rows
@@ -631,6 +662,31 @@ LayerBundle build_hierarchical_layer(const RunConfig& cfg, TempStorage& storage)
   return b;
 }
 
+LayerBundle build_host_layer(const RunConfig& cfg) {
+  LayerBundle b;
+  b.table_block = std::make_shared<nve::HostMemBlock>(static_cast<size_t>(cfg.embedding_dim),
+                                                    static_cast<size_t>(cfg.num_rows), cfg.dtype());
+  nve::LinearHostTableConfig table_cfg;
+  table_cfg.key_size = sizeof(IndexT);
+  table_cfg.max_value_size = cfg.row_size();
+  table_cfg.value_dtype = cfg.dtype();
+  table_cfg.emb_table = b.table_block->get_ptr();
+  table_cfg.num_rows = cfg.num_rows;
+  if (cfg.task_size_threshold > 0) table_cfg.task_size_threshold = cfg.task_size_threshold;
+  auto table = std::make_shared<nve::LinearHostTable<IndexT>>(table_cfg);
+
+  // Keys stay in [0, num_rows), so no lookup misses and no default embedding is needed.
+  typename nve::HostEmbeddingLayer<IndexT>::Config layer_cfg;
+  layer_cfg.layer_name = cfg.layer_name("bench_host");
+  layer_cfg.disable_threadpool = cfg.disable_threadpool;
+  if (cfg.task_size_threshold > 0) layer_cfg.task_size_threshold = cfg.task_size_threshold;
+  b.layer = std::make_shared<nve::HostEmbeddingLayer<IndexT>>(layer_cfg, table);
+  b.tier_names = {"linear_host"};
+  b.description = "host layer, LinearHostTable over a HostMemBlock (host memory), ";
+  b.description += cfg.disable_threadpool ? "lookups on the calling thread" : "lookups on the thread pool";
+  return b;
+}
+
 // Mirrors AutoInsertHandler::collect_keys_and_data: a collection holds max(num_keys, min_insert_size)
 // keys, later lookups only top it up to min_insert_size, and the insert fires once that is reached.
 class WarmupInserter final {
@@ -672,16 +728,18 @@ LayerBundle build_layer(const RunConfig& cfg, TempStorage& storage) {
   if (cfg.layer == "gpu") return build_gpu_layer(cfg);
   if (cfg.layer == "linear_uvm") return build_linear_uvm_layer(cfg);
   if (cfg.layer == "hierarchical") return build_hierarchical_layer(cfg, storage);
-  NVE_THROW_("Unsupported --layer '", cfg.layer, "' (gpu|linear_uvm|hierarchical)");
+  if (cfg.layer == "host") return build_host_layer(cfg);
+  NVE_THROW_("Unsupported --layer '", cfg.layer, "' (gpu|linear_uvm|hierarchical|host)");
 }
 
-// Populate the dense table (gpu / linear_uvm) and every store tier with rows [0, num_rows).
+// Populate the dense table (gpu / linear_uvm / host) and every store tier with rows [0, num_rows).
 double prefill(const RunConfig& cfg, LayerBundle& b, nve::context_ptr_t& ctx) {
   const auto t0 = clock_type::now();
   const int64_t row_size = cfg.row_size();
   if (b.table_block) {
     // Touching the table from the host leaves managed pages resident in system memory.
-    if (b.table_block->get_type() == nve::MemBlockType::MANAGED) {
+    const nve::MemBlockType block_type = b.table_block->get_type();
+    if (block_type == nve::MemBlockType::MANAGED || block_type == nve::MemBlockType::HOST) {
       std::memset(b.table_block->get_ptr(), 0, b.table_block->get_size_in_bytes());
     } else {
       NVE_CHECK_(cudaMemset(b.table_block->get_ptr(), 0, b.table_block->get_size_in_bytes()));
@@ -883,24 +941,29 @@ struct ThreadResult {
 void worker_main(const RunConfig& cfg, const LayerBundle& bundle, nve::context_ptr_t ctx, int64_t thread_idx,
                  Barrier& barrier, ThreadResult& result) {
   nve::EmbeddingLayerBase* const layer = bundle.layer.get();
-  NVE_CHECK_(cudaSetDevice(cfg.device));
+  if (cfg.use_cuda) NVE_CHECK_(cudaSetDevice(cfg.device));
   const int64_t row_size = cfg.row_size();
   const int64_t keys_per_step = cfg.keys_per_step();
   const size_t step_key_bytes = static_cast<size_t>(keys_per_step) * sizeof(IndexT);
   const size_t num_tables = static_cast<size_t>(layer->get_num_tables());
   const cudaStream_t lookup_stream = ctx->get_lookup_stream();
+  // Host-only lookups return once done; without CUDA there is no stream to sync.
+  const auto sync_lookups = [&] {
+    if (cfg.use_cuda) NVE_CHECK_(cudaStreamSynchronize(lookup_stream));
+  };
+  const bool pinned = cfg.host_buffers == "pinned";
   KeyGenerator keygen(cfg, cfg.seed + 1000 * static_cast<uint64_t>(thread_idx + 1));
 
-  // Output lands where the last GPU tier writes it; a host-only layer gathers straight into pinned memory.
+  // Output lands where the last GPU tier writes it; a host-only layer gathers straight into host memory.
   const size_t out_bytes = static_cast<size_t>(keys_per_step * row_size);
   std::unique_ptr<DeviceBuffer> d_out;
-  std::unique_ptr<PinnedBuffer> h_out;
-  if (cfg.has_gpu_tier()) d_out = std::make_unique<DeviceBuffer>(out_bytes); else h_out = std::make_unique<PinnedBuffer>(out_bytes);
+  std::unique_ptr<HostBuffer> h_out;
+  if (cfg.has_gpu_tier()) d_out = std::make_unique<DeviceBuffer>(out_bytes); else h_out = std::make_unique<HostBuffer>(out_bytes, pinned);
   void* const out_ptr = cfg.has_gpu_tier() ? d_out->ptr : h_out->ptr;
   // Measured key sets, generated before each phase and optionally moved to the GPU.
   const bool fresh_latency_keys = cfg.latency_keys == "fresh";
   const auto key_steps = static_cast<size_t>(fresh_latency_keys ? std::max(cfg.num_steps, cfg.latency_steps) : cfg.num_steps);
-  PinnedBuffer h_keys(step_key_bytes * key_steps);
+  HostBuffer h_keys(step_key_bytes * key_steps, pinned);
   std::unique_ptr<DeviceBuffer> d_keys;
   if (cfg.keys_on_gpu) d_keys = std::make_unique<DeviceBuffer>(step_key_bytes * key_steps);
   auto generate_keys = [&](int64_t steps) {
@@ -930,7 +993,7 @@ void worker_main(const RunConfig& cfg, const LayerBundle& bundle, nve::context_p
       for (const auto& t : bundle.cache_tables) inserters.push_back(std::make_unique<WarmupInserter>(cfg, t, layer));
     }
     const int64_t chunk_steps = std::min(kWarmupChunk, cfg.num_warmup_steps);
-    PinnedBuffer h_chunk(step_key_bytes * static_cast<size_t>(std::max<int64_t>(chunk_steps, 1)));
+    HostBuffer h_chunk(step_key_bytes * static_cast<size_t>(std::max<int64_t>(chunk_steps, 1)), pinned);
     std::unique_ptr<DeviceBuffer> d_chunk;
     const bool chunk_on_gpu = cfg.keys_on_gpu && !insert_mode;  // insert() takes host keys
     if (chunk_on_gpu) d_chunk = std::make_unique<DeviceBuffer>(step_key_bytes * static_cast<size_t>(std::max<int64_t>(chunk_steps, 1)));
@@ -948,7 +1011,7 @@ void worker_main(const RunConfig& cfg, const LayerBundle& bundle, nve::context_p
           layer->lookup(ctx, keys_per_step, base + s * keys_per_step, out_ptr, row_size, nullptr, nullptr, nullptr);
         }
       }
-      NVE_CHECK_(cudaStreamSynchronize(lookup_stream));
+      sync_lookups();
     }
     for (auto& ins : inserters) ins->flush(ctx);
     ctx->wait();  // let pending (auto-)inserts settle before measuring
@@ -970,7 +1033,7 @@ void worker_main(const RunConfig& cfg, const LayerBundle& bundle, nve::context_p
       for (size_t t = 0; t < num_tables; ++t) result.hitrates[t].push_back(hitrates[t]);
     }
   }
-  NVE_CHECK_(cudaStreamSynchronize(lookup_stream));
+  sync_lookups();
   result.tput_end = clock_type::now();
   // Replayed keys were auto-inserted into the caches during the throughput phase, which flatters the
   // latency of every cache tier; fresh keys are new draws from the same distribution.
@@ -982,11 +1045,11 @@ void worker_main(const RunConfig& cfg, const LayerBundle& bundle, nve::context_p
   result.latency_ms.reserve(static_cast<size_t>(cfg.latency_steps));
   for (int64_t s = 0; s < cfg.latency_steps; ++s) {
     const bool collect = cfg.hitrate_interval > 0 && (s % cfg.hitrate_interval) == 0;
-    NVE_CHECK_(cudaStreamSynchronize(lookup_stream));
+    sync_lookups();
     const auto t0 = clock_type::now();
     layer->lookup(ctx, keys_per_step, step_keys(fresh_latency_keys ? s : s % cfg.num_steps), out_ptr, row_size, nullptr,
                   nullptr, collect ? hitrates.data() : nullptr);
-    NVE_CHECK_(cudaStreamSynchronize(lookup_stream));
+    sync_lookups();
     result.latency_ms.push_back(seconds_between(t0, clock_type::now()) * 1e3);
     if (collect) {
       for (size_t t = 0; t < num_tables; ++t) result.lat_hitrates[t].push_back(hitrates[t]);
@@ -1023,7 +1086,7 @@ void write_csv(const std::string& path, const MetricList& metrics) {
 RunConfig parse_args(int argc, char** argv) {
   argparse::ArgumentParser args("single_layer_bench");
   args.add_description("Throughput, hit-rate and latency benchmark of a single embedding layer through the C++ API");
-  args.add_argument("--layer").default_value(std::string("linear_uvm")).help("layer type: gpu | linear_uvm | hierarchical");
+  args.add_argument("--layer").default_value(std::string("linear_uvm")).help("layer type: gpu | linear_uvm | hierarchical | host");
   args.add_argument("--host_table").default_value(std::string("nvhm")).help("hierarchical host tier: nvhm | rocksdb | linear_file | redis");
   args.add_argument("--remote_table").default_value(std::string("none")).help("hierarchical remote tier: none | rocksdb | linear_file | redis (turns the host tier into a cache)");
   args.add_argument("-dt", "--data_type").default_value(std::string("float32")).help("float32 | float16");
@@ -1052,6 +1115,9 @@ RunConfig parse_args(int argc, char** argv) {
   args.add_argument("-c", "--clear").default_value(false).implicit_value(true).help("clear all tables before prefill (persistent stores)");
   args.add_argument("--device").default_value(0).scan<'i', int>().help("CUDA device id");
   args.add_argument("--threadpool_workers").default_value(int64_t(0)).scan<'i', int64_t>().help("workers of the default thread pool used by host tiers, 0 = library default");
+  args.add_argument("--disable_threadpool").default_value(false).implicit_value(true).help("host layer: run lookups on the calling thread instead of the thread pool");
+  args.add_argument("--task_size_threshold").default_value(int64_t(0)).scan<'i', int64_t>().help("host layer: keys per thread pool task (table lookups and layer pooling), 0 = library default");
+  args.add_argument("--host_buffers").default_value(std::string("auto")).help("lookup keys / output in host memory: auto (pinned with CUDA, else pageable) | pinned (cudaMallocHost) | pageable (malloc)");
   args.add_argument("--seed").default_value(uint64_t(42)).scan<'i', uint64_t>().help("RNG seed");
   args.add_argument("--log_level").default_value(std::string("warning")).help("NVE log level: critical|error|warning|perf|info|verbose");
   args.add_argument("--tag").default_value(std::string("")).help("free-form label written to the CSV");
@@ -1116,6 +1182,11 @@ RunConfig parse_args(int argc, char** argv) {
   cfg.clear = args.get<bool>("--clear");
   cfg.device = args.get<int>("--device");
   cfg.threadpool_workers = args.get<int64_t>("--threadpool_workers");
+  cfg.disable_threadpool = args.get<bool>("--disable_threadpool");
+  cfg.task_size_threshold = args.get<int64_t>("--task_size_threshold");
+  cfg.use_cuda = !cfg.is_host_layer() || ::driver_available();
+  cfg.host_buffers = args.get<std::string>("--host_buffers");
+  if (cfg.host_buffers == "auto") cfg.host_buffers = cfg.use_cuda ? "pinned" : "pageable";
   cfg.seed = args.get<uint64_t>("--seed");
   cfg.log_level = args.get<std::string>("--log_level");
   cfg.tag = args.get<std::string>("--tag");
@@ -1147,6 +1218,12 @@ RunConfig parse_args(int argc, char** argv) {
   NVE_CHECK_ARG_(cfg.warmup_mode == "lookup" || cfg.warmup_mode == "insert", "--warmup_mode must be lookup or insert");
   NVE_CHECK_ARG_(cfg.warmup_insert_size > 0, "--warmup_insert_size must be positive");
   NVE_CHECK_ARG_(cfg.nvhm_partitions > 0 && (cfg.nvhm_partitions & (cfg.nvhm_partitions - 1)) == 0, "--nvhm_partitions must be a power of 2");
+  NVE_CHECK_ARG_(cfg.is_host_layer() || ::driver_available(), "--layer ", cfg.layer,
+                 " needs a CUDA device; only --layer host runs without one");
+  NVE_CHECK_ARG_(cfg.host_buffers == "pinned" || cfg.host_buffers == "pageable",
+                 "--host_buffers must be auto, pinned or pageable");
+  NVE_CHECK_ARG_(cfg.use_cuda || cfg.host_buffers == "pageable", "--host_buffers pinned needs a CUDA device");
+  NVE_CHECK_ARG_(cfg.task_size_threshold >= 0, "--task_size_threshold must be non-negative");
   NVE_CHECK_ARG_(cfg.latency_keys == "fresh" || cfg.latency_keys == "replay", "--latency_keys must be fresh or replay");
   const auto keys_on = args.get<std::string>("--keys_on");
   NVE_CHECK_ARG_(keys_on == "gpu" || keys_on == "host", "--keys_on must be gpu or host");
@@ -1166,7 +1243,11 @@ nve::LogLevel_t parse_log_level(const std::string& s) {
 
 int run(const RunConfig& cfg) {
   nve::GetGlobalLogger()->set_verbosity_level(parse_log_level(cfg.log_level));
-  NVE_CHECK_(cudaSetDevice(cfg.device));
+  if (cfg.use_cuda) {
+    NVE_CHECK_(cudaSetDevice(cfg.device));
+  } else {
+    std::cout << "No CUDA device: host layer runs without CUDA" << std::endl;
+  }
   if (cfg.threadpool_workers > 0) {
     nve::configure_default_thread_pool({{"num_workers", cfg.threadpool_workers}});
   }
@@ -1194,6 +1275,8 @@ int run(const RunConfig& cfg) {
   const double setup_s = seconds_between(setup_start, clock_type::now());
   if (!cfg.dump_hier.empty() && !cfg.dumps_tables()) std::cout << "--dump_hier ignored: layer is not hierarchical" << std::endl;
   if (!cfg.load_hier.empty() && !cfg.loads_tables()) std::cout << "--load_hier ignored: layer is not hierarchical" << std::endl;
+  if (cfg.disable_threadpool && !cfg.is_host_layer()) std::cout << "--disable_threadpool ignored: layer is not host" << std::endl;
+  if (cfg.task_size_threshold > 0 && !cfg.is_host_layer()) std::cout << "--task_size_threshold ignored: layer is not host" << std::endl;
   const double host_mem_delta_gb = mem_before_gb - mem_available_gb();
 
   std::cout << "Layer: " << bundle.description << "; ";
@@ -1205,7 +1288,7 @@ int run(const RunConfig& cfg) {
               << fmt(static_cast<double>(cfg.gpu_cache_bytes()) / kGiB, 3) << " GB)";
   }
   if (cfg.layer == "hierarchical" && cfg.has_remote()) std::cout << ", host cache " << cfg.host_cache_rows() << " rows";
-  std::cout << ", keys on " << (cfg.keys_on_gpu ? "gpu" : "host");
+  std::cout << ", keys on " << (cfg.keys_on_gpu ? "gpu" : "host (" + cfg.host_buffers + ")");
   std::cout << "\nSetup: " << fmt(setup_s, 2) << " s (prefill " << fmt(prefill_s, 2) << " s, file create "
             << fmt(file_create_s, 2) << " s), host mem delta " << fmt(host_mem_delta_gb, 2) << " GB" << std::endl;
 
@@ -1219,8 +1302,10 @@ int run(const RunConfig& cfg) {
   std::vector<ThreadContext> thread_ctx(static_cast<size_t>(total_threads));
   for (int64_t i = 0; i < total_threads; ++i) {
     auto& tc = thread_ctx[static_cast<size_t>(i)];
-    NVE_CHECK_(cudaStreamCreateWithFlags(&tc.lookup, cudaStreamNonBlocking));
-    NVE_CHECK_(cudaStreamCreateWithFlags(&tc.modify, cudaStreamNonBlocking));
+    if (cfg.use_cuda) {
+      NVE_CHECK_(cudaStreamCreateWithFlags(&tc.lookup, cudaStreamNonBlocking));
+      NVE_CHECK_(cudaStreamCreateWithFlags(&tc.modify, cudaStreamNonBlocking));
+    }
     tc.ctx = bundles[static_cast<size_t>(i / cfg.threads)].layer->create_execution_context(tc.lookup, tc.modify, nullptr, nullptr);
   }
   std::vector<ThreadResult> results(static_cast<size_t>(total_threads));
@@ -1319,7 +1404,7 @@ int run(const RunConfig& cfg) {
   // --- CSV ------------------------------------------------------------------------------------
   if (!cfg.csv_filename.empty()) {
     MetricList m = {
-        {"timestamp", now_string()}, {"hostname", host_name()}, {"gpu", gpu_name(cfg.device)}, {"tag", cfg.tag},
+        {"timestamp", now_string()}, {"hostname", host_name()}, {"gpu", cfg.use_cuda ? gpu_name(cfg.device) : "none"}, {"tag", cfg.tag},
         {"layer", cfg.layer}, {"host_table", cfg.layer == "hierarchical" ? cfg.host_table : ""},
         {"remote_table", cfg.layer == "hierarchical" ? cfg.remote_table : ""},
         {"data_type", cfg.data_type}, {"embedding_dim", std::to_string(cfg.embedding_dim)},
@@ -1335,6 +1420,9 @@ int run(const RunConfig& cfg) {
         {"file_io_engine", cfg.uses_linear_file() ? cfg.file_io_engine : ""},
         {"file_threads", cfg.uses_linear_file() ? std::to_string(cfg.file_threads) : ""},
         {"file_coalesce", cfg.uses_linear_file() ? std::to_string(cfg.file_coalesce) : ""},
+        {"disable_threadpool", cfg.is_host_layer() ? std::to_string(cfg.disable_threadpool) : ""},
+        {"task_size_threshold", cfg.is_host_layer() ? std::to_string(cfg.task_size_threshold) : ""},
+        {"host_buffers", cfg.keys_on_gpu && cfg.has_gpu_tier() ? "" : cfg.host_buffers},
         {"inference_time_s", fmt(infer_time, 4)}, {"mkps", fmt(kps / 1e6, 2)}, {"gbps", fmt(gbps, 2)},
     };
     for (size_t t = 0; t < kMaxTiers; ++t) {
@@ -1374,8 +1462,10 @@ int run(const RunConfig& cfg) {
   for (auto& tc : thread_ctx) {
     tc.ctx->wait();
     tc.ctx.reset();
-    NVE_CHECK_(cudaStreamDestroy(tc.lookup));
-    NVE_CHECK_(cudaStreamDestroy(tc.modify));
+    if (cfg.use_cuda) {
+      NVE_CHECK_(cudaStreamDestroy(tc.lookup));
+      NVE_CHECK_(cudaStreamDestroy(tc.modify));
+    }
   }
   return 0;
 }

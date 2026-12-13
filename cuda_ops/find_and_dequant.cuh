@@ -31,8 +31,9 @@ namespace nve {
 // DTYPE's dequantized ParamType (e.g. __half storage dequantized to a float output, or vice
 // versa); the final Cast<DequantVecType, OutVecType> converts the dequantized value to OUTPUT_TYPE.
 //
-// A quantized row is laid out as [ q[row_size_in_elements] ][ scale ][ offset? ] where q is
-// DTYPE's storage type and scale/offset are ParamType, matching row_size_in_bytes(DTYPE, ...).
+// A quantized row is laid out as [ q[row_size_in_elements] ][ scale ][ offset? ], or for
+// group-wise INT4 as [ 4-bit codes ][ one scale per group ], where q is DTYPE's storage type
+// and scale/offset are ParamType, matching row_size_in_bytes(DTYPE, ...).
 //
 // Each warp (SUBWARP_WIDTH lanes) resolves SUBWARP_WIDTH row addresses (one per lane), then walks
 // s = 0..SUBWARP_WIDTH-1 broadcasting lane s's address to the whole warp so the warp cooperatively
@@ -112,6 +113,14 @@ __global__ void find_and_dequant(const IndexT* d_keys, const size_t len,
                     uint32_t offset = base + threadIdx.x + u * SUBWARP_WIDTH;
                     if (offset < row_size_in_vecs)
                     {
+                        if constexpr (is_quant_int4_group(DTYPE))
+                        {
+                            const char* scales =
+                                (const char*)src_ptr + row_size_in_vecs * sizeof(InputVecType);
+                            const uint32_t group = offset * VEC_SIZE_IN_ELEMENTS
+                                / QuantizationHelper<DTYPE>::group_size;
+                            memcpy(&qscale, scales + group * sizeof(ParamType), sizeof(ParamType));
+                        }
                         DequantVecType deq = dequantize<QuantizationHelper<DTYPE>, DequantVecType, InputVecType>(in[u], qscale, qoffset);
                         OutVecType out = Cast<DequantVecType, OutVecType>(deq);
                         *(OutVecType*)(d_values + out_row * stride + offset * sizeof(OutVecType)) = out;
@@ -156,7 +165,13 @@ cudaError_t call_find_and_dequant_resolved(const IndexT* d_keys, const size_t le
             } \
         } while (0)
 
-    if (row_bytes % sizeof(typename QuantizationHelper<DTYPE>::Vec4) == 0 && row_size_in_elements % 4 == 0)
+    if constexpr (is_quant_int4_group(DTYPE))
+    {
+        NVE_CHECK_ARG_(static_cast<uint64_t>(row_bytes) <= data.row_size_in_bytes,
+                       "Packed INT4 row exceeds the stored row width");
+        NVE_FAD_DISPATCH(typename QuantizationHelper<DTYPE>::Vec4, typename VecWidthHelper<ParamType>::Vec4, typename VecWidthHelper<OUTPUT_TYPE>::Vec4);
+    }
+    else if (row_bytes % sizeof(typename QuantizationHelper<DTYPE>::Vec4) == 0 && row_size_in_elements % 4 == 0)
     {
         NVE_FAD_DISPATCH(typename QuantizationHelper<DTYPE>::Vec4, typename VecWidthHelper<ParamType>::Vec4, typename VecWidthHelper<OUTPUT_TYPE>::Vec4);
     }
@@ -192,6 +207,14 @@ cudaError_t call_find_and_dequant_output_resolved(const IndexT* d_keys, const si
             return call_find_and_dequant_resolved<DataType_t::QUint8RowwiseF32, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
         case DataType_t::QUint8RowwiseF16:
             return call_find_and_dequant_resolved<DataType_t::QUint8RowwiseF16, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
+        case DataType_t::QInt4Group32F16:
+            return call_find_and_dequant_resolved<DataType_t::QInt4Group32F16, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
+        case DataType_t::QInt4Group32F32:
+            return call_find_and_dequant_resolved<DataType_t::QInt4Group32F32, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
+        case DataType_t::QInt4Group16F16:
+            return call_find_and_dequant_resolved<DataType_t::QInt4Group16F16, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
+        case DataType_t::QInt4Group16F32:
+            return call_find_and_dequant_resolved<DataType_t::QInt4Group16F32, OUTPUT_TYPE, IndexT, CacheDataT>(d_keys, len, d_values, d_table, row_size_in_elements, data, stream, stride, load_indices, curr_table);
         default:
             NVE_THROW_("Unsupported data type for find_and_dequant ", dtype);
     }

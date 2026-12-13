@@ -76,6 +76,8 @@ HierarchicalEmbeddingLayer<KeyType>::HierarchicalEmbeddingLayer(
     NVE_CHECK_(table->get_max_row_size() == tables_.at(0)->get_max_row_size(), "All layer tables must have the same row size");
     // Equal row sizes can still hold differently encoded rows; untyped (Unknown) tables store the layer's rows as is.
     const DataType_t table_type = table->get_value_type();
+    NVE_CHECK_(!is_quant_int4_group(table_type),
+               "Hierarchical embedding layer does not support group-wise INT4 lookup");
     if (table_type != DataType_t::Unknown) {
       NVE_CHECK_(value_type_ == DataType_t::Unknown || table_type == value_type_,
                  "All layer tables must have the same value type, got ", value_type_, " and ", table_type);
@@ -359,6 +361,7 @@ void HierarchicalEmbeddingLayer<KeyType>::insert(context_ptr_t& ctx, const int64
     NVE_CHECK_(table != nullptr);
     auto table_ctx = layer_ctx->table_contexts_.at(i);
     NVE_CHECK_(table_ctx != nullptr, "Invalid table context");
+    ScopedModifyLock modify_lock{handler_at(i)};
     table->insert(table_ctx, num_keys, keys_bw, value_stride, value_size, values_bw);
   }
 }

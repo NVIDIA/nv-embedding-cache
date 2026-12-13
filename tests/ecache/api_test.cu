@@ -20,8 +20,11 @@
 #include "embedding_cache_combined.cuh"
 #include "datagen.h"
 #include <algorithm>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
+#include <type_traits>
 #include "../common/check_error.h"
 #include <default_allocator.hpp>
 using namespace nve;
@@ -776,6 +779,255 @@ TEST(CustomFlow, ClosedWhenScopeExitsViaThrow)
     EXPECT_TRUE(cache.writer_can_acquire()) << "custom flow leaked on the throw path";
 }
 
+// An empty way holds sentinel_key as its tag. When the tag was key / num_sets, an empty way in
+// set s looked like the key sentinel * num_sets + s. With sentinel 0 that is every key < num_sets.
+// With sentinel -1 it is -num_sets + s, which only hashes back to set s when num_sets is a power
+// of two, so the cache is sized to exactly 256 sets. Look up keys around the alias range on an
+// empty cache (all must miss), then insert half of them and check exactly the other half miss.
+template <typename IndexT, template <typename, typename> class CacheTmpl>
+void RunSentinelAliasTest(IndexT sentinel)
+{
+    using CacheT = CacheTmpl<IndexT, IndexT>;
+    constexpr size_t row_size = 64;
+    constexpr size_t target_sets = 256;
+
+    DefaultAllocator allocator(DefaultAllocator::DEFAULT_HOST_ALLOC_THRESHOLD);
+    Logger logger;
+    typename CacheT::CacheConfig config;
+    config.embed_width_in_bytes = row_size;
+    config.num_tables = 1;
+    config.sentinel_key = sentinel;
+
+    auto make_cache = [&](size_t cache_sz)
+    {
+        config.cache_sz_in_bytes = cache_sz;
+        auto c = std::make_unique<CacheT>(&allocator, &logger, config);
+        CHECK_EC(c->init());
+        return c;
+    };
+    auto sets_of = [](const CacheT& c) { return c.get_max_num_embedding_vectors_in_cache() / CacheT::NUM_WAYS; };
+
+    // num_sets = floor(cache_sz / bytes_per_set). One probe narrows bytes_per_set to a few
+    // candidates; take the first that gives exactly target_sets.
+    const size_t probe_sz = target_sets * row_size * CacheT::NUM_WAYS;
+    const size_t probe_sets = sets_of(*make_cache(probe_sz));
+    ASSERT_GT(probe_sets, 0u);
+    std::unique_ptr<CacheT> cache_holder;
+    for (size_t per_set = probe_sz / (probe_sets + 1) + 1; per_set <= probe_sz / probe_sets; per_set++)
+    {
+        cache_holder = make_cache(target_sets * per_set);
+        if (sets_of(*cache_holder) == target_sets)
+        {
+            break;
+        }
+    }
+    ASSERT_NE(cache_holder, nullptr);
+    CacheT& cache = *cache_holder;
+    const size_t num_sets = sets_of(cache);
+    ASSERT_EQ(num_sets, target_sets);
+
+    // 2 * num_sets keys starting at sentinel - num_sets, skipping the sentinel itself
+    std::vector<IndexT> keys;
+    for (size_t i = 0; i <= 2 * num_sets; i++)
+    {
+        const IndexT k = static_cast<IndexT>(sentinel - static_cast<IndexT>(num_sets) + static_cast<IndexT>(i));
+        if (k != sentinel)
+        {
+            keys.push_back(k);
+        }
+    }
+    const size_t n = keys.size();
+
+    cudaStream_t stream;
+    CHECK_CUDA_ERROR(cudaStreamCreate(&stream));
+    LookupContextHandle h_lookup;
+    ModifyContextHandle h_modify;
+    CHECK_EC(cache.lookup_context_create(h_lookup, nullptr, 0));
+    CHECK_EC(cache.modify_context_create(h_modify, static_cast<uint32_t>(n)));
+
+    IndexT* d_keys = nullptr;
+    IndexT* d_missing_keys = nullptr;
+    uint64_t* d_missing_index = nullptr;
+    size_t* d_missing_len = nullptr;
+    int8_t* d_values = nullptr;
+    int8_t* h_table = nullptr;
+    CHECK_CUDA_ERROR(cudaMalloc(&d_keys, n * sizeof(IndexT)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_keys, n * sizeof(IndexT)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_index, n * sizeof(uint64_t)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_len, sizeof(size_t)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_values, n * row_size));
+    CHECK_CUDA_ERROR(cudaMallocHost(&h_table, n * row_size));
+    CHECK_CUDA_ERROR(cudaMemcpy(d_keys, keys.data(), n * sizeof(IndexT), cudaMemcpyDefault));
+
+    auto missing_keys = [&]()
+    {
+        CHECK_EC(cache.lookup(h_lookup, d_keys, n, d_values, d_missing_index, d_missing_keys, d_missing_len, 0, row_size, stream));
+        size_t missing_len = 0;
+        CHECK_CUDA_ERROR(cudaMemcpyAsync(&missing_len, d_missing_len, sizeof(size_t), cudaMemcpyDefault, stream));
+        CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+        std::vector<IndexT> out(missing_len);
+        CHECK_CUDA_ERROR(cudaMemcpy(out.data(), d_missing_keys, missing_len * sizeof(IndexT), cudaMemcpyDefault));
+        return std::set<IndexT>(out.begin(), out.end());
+    };
+
+    EXPECT_EQ(missing_keys(), std::set<IndexT>(keys.begin(), keys.end())) << "empty cache returned a hit";
+
+    // insert every other key; is_linear=false so data pointers follow array position (keys may be negative)
+    std::vector<IndexT> inserted;
+    std::set<IndexT> not_inserted;
+    for (size_t i = 0; i < n; i++)
+    {
+        if (i % 2 == 0)
+        {
+            inserted.push_back(keys[i]);
+        }
+        else
+        {
+            not_inserted.insert(keys[i]);
+        }
+    }
+    std::vector<cudaStream_t> streams = {stream};
+    DefaultECEvent sync_event(streams);
+    DefaultHistogram hist(inserted.data(), inserted.size(), (const int8_t*)h_table, row_size, false);
+    CHECK_EC(cache.insert(h_modify, hist.get_keys(), hist.get_priority(), hist.get_data(), hist.get_num_bins(), 0, &sync_event, stream));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+    EXPECT_EQ(missing_keys(), not_inserted);
+
+    CHECK_EC(cache.lookup_context_destroy(h_lookup));
+    CHECK_EC(cache.modify_context_destroy(h_modify));
+    CHECK_CUDA_ERROR(cudaFree(d_keys));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_keys));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_index));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_len));
+    CHECK_CUDA_ERROR(cudaFree(d_values));
+    CHECK_CUDA_ERROR(cudaFreeHost(h_table));
+    CHECK_CUDA_ERROR(cudaStreamDestroy(stream));
+}
+
+TEST(SentinelAlias, HostModifyZero)
+{
+    RunSentinelAliasTest<uint32_t, CacheSAHostModify>(0);
+    RunSentinelAliasTest<int32_t, CacheSAHostModify>(0);
+    RunSentinelAliasTest<int64_t, CacheSAHostModify>(0);
+}
+
+TEST(SentinelAlias, HostModifyMinusOne)
+{
+    RunSentinelAliasTest<int32_t, CacheSAHostModify>(-1);
+    RunSentinelAliasTest<int64_t, CacheSAHostModify>(-1);
+}
+
+TEST(SentinelAlias, DeviceModifyZero)
+{
+    RunSentinelAliasTest<uint32_t, CacheSADeviceModify>(0);
+    RunSentinelAliasTest<int32_t, CacheSADeviceModify>(0);
+    RunSentinelAliasTest<int64_t, CacheSADeviceModify>(0);
+}
+
+TEST(SentinelAlias, DeviceModifyMinusOne)
+{
+    RunSentinelAliasTest<int32_t, CacheSADeviceModify>(-1);
+    RunSentinelAliasTest<int64_t, CacheSADeviceModify>(-1);
+}
+
+// Erasing the sentinel key itself must not match the empty ways (which hold the sentinel as their
+// tag). Each such way used to add a modify entry, so a batch of up to max_update_sz keys could write
+// up to NUM_WAYS times as many entries as the context holds. Erase {sentinel, k} with k cached and
+// check that exactly one entry was produced and k is gone.
+template <typename IndexT, template <typename, typename> class CacheTmpl>
+void RunSentinelInvalidateTest(IndexT sentinel)
+{
+    using CacheT = CacheTmpl<IndexT, IndexT>;
+    constexpr bool device_modify = std::is_same_v<CacheT, CacheSADeviceModify<IndexT, IndexT>>;
+    constexpr size_t row_size = 64;
+    constexpr uint32_t max_update = 64;
+
+    DefaultAllocator allocator(DefaultAllocator::DEFAULT_HOST_ALLOC_THRESHOLD);
+    Logger logger;
+    typename CacheT::CacheConfig config;
+    config.embed_width_in_bytes = row_size;
+    config.num_tables = 1;
+    config.sentinel_key = sentinel;
+    config.cache_sz_in_bytes = 64 * CacheT::NUM_WAYS * row_size;
+    CacheT cache(&allocator, &logger, config);
+    CHECK_EC(cache.init());
+
+    cudaStream_t stream;
+    CHECK_CUDA_ERROR(cudaStreamCreate(&stream));
+    std::vector<cudaStream_t> streams = {stream};
+    DefaultECEvent sync_event(streams);
+    LookupContextHandle h_lookup;
+    ModifyContextHandle h_modify;
+    CHECK_EC(cache.lookup_context_create(h_lookup, nullptr, 0));
+    CHECK_EC(cache.modify_context_create(h_modify, max_update));
+
+    const IndexT key = static_cast<IndexT>(sentinel + 5);
+    int8_t* h_table = nullptr;
+    CHECK_CUDA_ERROR(cudaMallocHost(&h_table, row_size));
+    DefaultHistogram hist(&key, 1, (const int8_t*)h_table, row_size, false);
+    CHECK_EC(cache.insert(h_modify, hist.get_keys(), hist.get_priority(), hist.get_data(), hist.get_num_bins(), 0, &sync_event, stream));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+    const std::vector<IndexT> erase_keys = {sentinel, key};
+    IndexT* d_keys = nullptr;
+    CHECK_CUDA_ERROR(cudaMalloc(&d_keys, erase_keys.size() * sizeof(IndexT)));
+    CHECK_CUDA_ERROR(cudaMemcpy(d_keys, erase_keys.data(), erase_keys.size() * sizeof(IndexT), cudaMemcpyDefault));
+    CHECK_EC(cache.invalidate(h_modify, device_modify ? d_keys : erase_keys.data(), erase_keys.size(), 0, &sync_event, stream));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+    auto* ctx = reinterpret_cast<typename CacheT::ModifyContext*>(h_modify.handle);
+    uint32_t num_entries = 0;
+    if constexpr (device_modify)
+    {
+        CHECK_CUDA_ERROR(cudaMemcpy(&num_entries, &ctx->d_list->num_entries, sizeof(uint32_t), cudaMemcpyDefault));
+    }
+    else
+    {
+        num_entries = ctx->list->num_entries;
+    }
+    EXPECT_EQ(num_entries, 1u) << "sentinel " << int64_t(sentinel);
+
+    // the cached key must now miss
+    IndexT* d_missing_keys = nullptr;
+    uint64_t* d_missing_index = nullptr;
+    size_t* d_missing_len = nullptr;
+    int8_t* d_values = nullptr;
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_keys, sizeof(IndexT)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_index, sizeof(uint64_t)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_missing_len, sizeof(size_t)));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_values, row_size));
+    CHECK_EC(cache.lookup(h_lookup, d_keys + 1, 1, d_values, d_missing_index, d_missing_keys, d_missing_len, 0, row_size, stream));
+    size_t missing_len = 0;
+    CHECK_CUDA_ERROR(cudaMemcpyAsync(&missing_len, d_missing_len, sizeof(size_t), cudaMemcpyDefault, stream));
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+    EXPECT_EQ(missing_len, 1u) << "erased key still cached, sentinel " << int64_t(sentinel);
+
+    CHECK_EC(cache.lookup_context_destroy(h_lookup));
+    CHECK_EC(cache.modify_context_destroy(h_modify));
+    CHECK_CUDA_ERROR(cudaFree(d_keys));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_keys));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_index));
+    CHECK_CUDA_ERROR(cudaFree(d_missing_len));
+    CHECK_CUDA_ERROR(cudaFree(d_values));
+    CHECK_CUDA_ERROR(cudaFreeHost(h_table));
+    CHECK_CUDA_ERROR(cudaStreamDestroy(stream));
+}
+
+TEST(SentinelAlias, HostModifyInvalidateSentinelKey)
+{
+    RunSentinelInvalidateTest<uint32_t, CacheSAHostModify>(0);
+    RunSentinelInvalidateTest<int64_t, CacheSAHostModify>(0);
+    RunSentinelInvalidateTest<int64_t, CacheSAHostModify>(-1);
+}
+
+TEST(SentinelAlias, DeviceModifyInvalidateSentinelKey)
+{
+    RunSentinelInvalidateTest<uint32_t, CacheSADeviceModify>(0);
+    RunSentinelInvalidateTest<int64_t, CacheSADeviceModify>(0);
+    RunSentinelInvalidateTest<int64_t, CacheSADeviceModify>(-1);
+}
+
 using Test_UINT32_T_FLOAT = ApiTest<uint32_t, float>;
 using Test_INT32_T_FLOAT = ApiTest<int32_t, float>;
 using Test_INT64_T_FLOAT = ApiTest<int64_t, float>;
@@ -1041,4 +1293,52 @@ TEST(ErrorMacros, BasicThrow) {
         NVE_DEBUG_PRINT_("Test Caught: " << e.what() << std::endl);
     }
     EXPECT_EQ(caught_exceptions, 3);
+}
+
+// An event that fails to record: device-modify insert/invalidate must report the error instead of
+// writing data and tags without having waited for in-flight lookups.
+class FailingRecordEvent : public IECEvent
+{
+public:
+    ECError event_record() override { return ECERROR_CUDA_ERROR; }
+    ECError event_wait_stream(cudaStream_t /*stream*/) override { return ECERROR_SUCCESS; }
+};
+
+TEST(DeviceModify, SyncEventFailureIsReported)
+{
+    using IndexT = int64_t;
+    using CacheT = CacheSADeviceModify<IndexT, IndexT>;
+    constexpr size_t row_size = 64;
+
+    DefaultAllocator allocator(DefaultAllocator::DEFAULT_HOST_ALLOC_THRESHOLD);
+    Logger logger;
+    typename CacheT::CacheConfig config;
+    config.embed_width_in_bytes = row_size;
+    config.num_tables = 1;
+    config.cache_sz_in_bytes = 64 * CacheT::NUM_WAYS * row_size;
+    CacheT cache(&allocator, &logger, config);
+    CHECK_EC(cache.init());
+
+    cudaStream_t stream;
+    CHECK_CUDA_ERROR(cudaStreamCreate(&stream));
+    ModifyContextHandle h_modify;
+    CHECK_EC(cache.modify_context_create(h_modify, 1));
+
+    const IndexT key = 5;
+    int8_t* h_table = nullptr;
+    IndexT* d_key = nullptr;
+    CHECK_CUDA_ERROR(cudaMallocHost(&h_table, row_size));
+    CHECK_CUDA_ERROR(cudaMalloc(&d_key, sizeof(IndexT)));
+    CHECK_CUDA_ERROR(cudaMemcpy(d_key, &key, sizeof(IndexT), cudaMemcpyDefault));
+
+    FailingRecordEvent failing_event;
+    DefaultHistogram hist(&key, 1, (const int8_t*)h_table, row_size, false);
+    EXPECT_NE(cache.insert(h_modify, hist.get_keys(), hist.get_priority(), hist.get_data(), hist.get_num_bins(), 0, &failing_event, stream), ECERROR_SUCCESS);
+    EXPECT_NE(cache.invalidate(h_modify, d_key, 1, 0, &failing_event, stream), ECERROR_SUCCESS);
+    CHECK_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+    CHECK_EC(cache.modify_context_destroy(h_modify));
+    CHECK_CUDA_ERROR(cudaFree(d_key));
+    CHECK_CUDA_ERROR(cudaFreeHost(h_table));
+    CHECK_CUDA_ERROR(cudaStreamDestroy(stream));
 }

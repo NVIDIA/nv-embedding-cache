@@ -303,3 +303,64 @@ INSTANTIATE_TYPED_TEST_SUITE_P(EmbeddingLookup,    // TRTREC-44
                                EmbeddingCacheLookupRefTest,
                                EmbedTestPoolingTypes,
                                EmbeddingCacheLookupRefTestNames);
+
+// The output row offset (bag * row elements) must not wrap at 2^31 elements: here the last bag's
+// row starts at element 2^31 of a ~4 GiB fp16 output.
+TEST(FindAndCombineLargeOutput, RowOffsetPast2Pow31Elements) {
+  using IndexType = int64_t;
+  using CacheType = nve::CacheSAHostModify<IndexType, IndexType>;
+  constexpr int32_t kElements = 2048;
+  constexpr uint32_t kBags = (1u << 31) / kElements + 1;  // last bag starts at element 2^31
+  const size_t out_bytes = static_cast<size_t>(kBags) * kElements * sizeof(__half);
+
+  size_t free_bytes = 0, total_bytes = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+  if (free_bytes < out_bytes + (size_t(1) << 30)) {
+    GTEST_SKIP() << "needs " << (out_bytes >> 20) << " MiB of free device memory";
+  }
+
+  // One table row (key 0) of 1.0f; every bag looks up key 0 once and misses the empty cache.
+  std::vector<float> h_row(kElements, 1.0f);
+  float* d_table = nullptr;
+  IndexType* d_keys = nullptr;
+  __half* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_table, kElements * sizeof(float)), cudaSuccess);
+  std::unique_ptr<float, decltype(&cudaFree)> table_owner(d_table, &cudaFree);
+  ASSERT_EQ(cudaMemcpy(d_table, h_row.data(), kElements * sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_keys, kBags * sizeof(IndexType)), cudaSuccess);
+  std::unique_ptr<IndexType, decltype(&cudaFree)> keys_owner(d_keys, &cudaFree);
+  ASSERT_EQ(cudaMemset(d_keys, 0, kBags * sizeof(IndexType)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, out_bytes), cudaSuccess);
+  std::unique_ptr<__half, decltype(&cudaFree)> out_owner(d_out, &cudaFree);
+  ASSERT_EQ(cudaMemset(d_out, 0, out_bytes), cudaSuccess);
+
+  nve::DefaultAllocator allocator(nve::DefaultAllocator::DEFAULT_HOST_ALLOC_THRESHOLD);
+  nve::Logger logger;
+  typename CacheType::CacheConfig cfg;
+  cfg.embed_width_in_bytes = kElements * sizeof(float);
+  cfg.cache_sz_in_bytes = 64 * cfg.embed_width_in_bytes;
+  cfg.num_tables = 1;
+  CacheType cache(&allocator, &logger, cfg);
+  cache.init();
+  nve::LookupContextHandle lookup_handle;
+  ASSERT_EQ(cache.lookup_context_create(lookup_handle, nullptr, 0), ECERROR_SUCCESS);
+  auto cache_data = cache.get_cache_data(lookup_handle);
+
+  call_find_and_combine_kernel<IndexType, typename CacheType::CacheData>(
+      kBags, kBags, reinterpret_cast<const int8_t*>(d_table), d_keys, /*offsets=*/nullptr,
+      /*weights=*/nullptr, /*num_hot=*/1, cache_data, kElements, SparseType_t::Fixed,
+      PoolingType_t::Sum, /*load_indices=*/true, DataType_t::Float32, DataType_t::Float32,
+      DataType_t::Float32, DataType_t::Float16, d_out, 0);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  // The last bag's row must hold the pooled values.
+  std::vector<__half> last_row(kElements);
+  ASSERT_EQ(cudaMemcpy(last_row.data(), d_out + static_cast<size_t>(kBags - 1) * kElements,
+                       kElements * sizeof(__half), cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  for (int32_t i = 0; i < kElements; i++) {
+    ASSERT_EQ(__half2float(last_row[i]), 1.0f) << "elem " << i;
+  }
+  EXPECT_EQ(cache.lookup_context_destroy(lookup_handle), ECERROR_SUCCESS);
+}

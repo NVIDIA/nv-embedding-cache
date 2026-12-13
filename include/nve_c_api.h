@@ -86,6 +86,13 @@ enum {
    * F16 = fp16 (4 bytes/row). */
   NVE_DTYPE_QUINT8_ROWWISE_F32 = 9,
   NVE_DTYPE_QUINT8_ROWWISE_F16 = 10,
+  /* Packed INT4: two 4-bit codes per byte, followed by one scale per group of values. GROUP<N>
+   * is the group size and the suffix the scale and output precision: F16 = fp16, F32 = fp32.
+   * GPU and LinearUVM support inference lookup. */
+  NVE_DTYPE_QINT4_GROUP32_F16 = 11,
+  NVE_DTYPE_QINT4_GROUP32_F32 = 12,
+  NVE_DTYPE_QINT4_GROUP16_F16 = 13,
+  NVE_DTYPE_QINT4_GROUP16_F32 = 14,
 };
 
 typedef enum {

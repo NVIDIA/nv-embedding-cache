@@ -105,9 +105,10 @@ void LinearUVMEmbeddingLayer<KeyType>::lookup(context_ptr_t& ctx, const int64_t 
     validate_pool_params(*pool_params);
   }
   const bool raw_concatenate = is_pooling_raw_concat(pool_params, gpu_table_->config().value_dtype);
-  if (raw_concatenate) {
+  // Plain lookup and raw Concatenate write a full stored row per key at output_stride.
+  if (!pool_params || raw_concatenate) {
     NVE_CHECK_ARG_(output_stride >= gpu_table_->config().row_size_in_bytes,
-               "Raw Concatenate output stride is smaller than the stored row width");
+               "Output stride is smaller than the stored row width");
   }
   const int64_t output_rows = get_lookup_output_rows(num_keys, pool_params);
   const auto output_buffer_size =
@@ -230,6 +231,7 @@ void LinearUVMEmbeddingLayer<KeyType>::insert(context_ptr_t& ctx, const int64_t 
   auto keys_bw = std::make_shared<BufferWrapper<const void>>(ctx, "keys", keys, keys_buffer_size);
   auto values_bw = std::make_shared<BufferWrapper<const void>>(ctx, "values", values, values_buffer_size);
 
+  ScopedModifyLock modify_lock{auto_insert_handler_};
   gpu_table_->insert(layer_ctx->table_contexts_.at(0), num_keys, std::move(keys_bw), value_stride, value_size, std::move(values_bw));
 }
 

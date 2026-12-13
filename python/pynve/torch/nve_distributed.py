@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import torch
+import socket
 import pynve.nve as nve
 import torch.distributed as dist
 from typing import override
@@ -31,6 +32,8 @@ class TorchDistEnv(nve.DistributedEnv):
            before calling dist.destroy_process_group()
         3. It's recommended to run Python applications using this, with torchrun/torchx
     """
+    _HOSTNAME_BYTES = 256  # HOST_NAME_MAX (255) + NUL
+
     def __init__(self):
         nve.DistributedEnv.__init__(self)
         if not dist.is_initialized():
@@ -43,10 +46,13 @@ class TorchDistEnv(nve.DistributedEnv):
         else:
             self.device = torch.device("cpu")
 
-        my_rank = torch.tensor([dist.get_rank()], device=self.device)
-        all_ranks = [torch.zeros_like(my_rank) for _ in range(dist.get_world_size())]
-        dist.all_gather(all_ranks, my_rank)
-        self.single_host_ = (torch.unique(torch.cat(all_ranks)).size(0) == dist.get_world_size())
+        # Single host iff every rank reports the same hostname (as the MPI env does). Gather
+        # fixed-width, NUL-padded names on self.device so NCCL needs no extra device setup.
+        name = socket.gethostname().encode()[:self._HOSTNAME_BYTES].ljust(self._HOSTNAME_BYTES, b"\0")
+        my_host = torch.frombuffer(bytearray(name), dtype=torch.uint8).to(self.device)
+        all_hosts = [torch.zeros_like(my_host) for _ in range(dist.get_world_size())]
+        dist.all_gather(all_hosts, my_host)
+        self.single_host_ = all(torch.equal(host, all_hosts[0]) for host in all_hosts)
 
     @override
     def rank(self):

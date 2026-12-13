@@ -55,6 +55,33 @@ inline constexpr bool is_weighted_pooling(const PoolingType_t pooling_type) noex
          pooling_type == PoolingType_t::WeightedMean;
 }
 
+// What a layer's pooled lookup does about malformed CSR offsets, i.e. a bag b without
+// 0 <= offsets[b] <= offsets[b + 1] <= num_keys
+enum class BoundsCheckMode : uint64_t {
+  None,     // No check. Pooling clamps each bag to [0, num_keys] where the layer's kernel does so.
+  Warning,  // Check, log the first malformed lookup, and pool with the offsets clamped.
+  Fatal,    // Check and throw.
+};
+
+static constexpr const char* to_string(const BoundsCheckMode mode) {
+  switch (mode) {
+    case BoundsCheckMode::None:
+      return "none";
+    case BoundsCheckMode::Warning:
+      return "warning";
+    case BoundsCheckMode::Fatal:
+      return "fatal";
+  }
+  return "invalid";
+}
+
+static inline std::ostream& operator<<(std::ostream& o, const BoundsCheckMode mode) {
+  return o << to_string(mode);
+}
+
+void to_json(nlohmann::json& json, const BoundsCheckMode mode);
+void from_json(const nlohmann::json& json, BoundsCheckMode& mode);
+
 // We rely on DataTypeID_t being 32bit when converting to DataType_t
 enum class DataTypeID_t : uint32_t {
   Unknown,
@@ -70,6 +97,10 @@ enum class DataTypeID_t : uint32_t {
   QUint8RowwiseF32, // uint8 values with per-row affine quantization (fp32 scale + offset),
                     // dequantized as value*scale + offset on lookup.
   QUint8RowwiseF16, // uint8 values with per-row affine quantization (fp16 scale + offset).
+  QInt4Group32F16,  // packed 4-bit values with one fp16 scale per group of 32 values.
+  QInt4Group32F32,  // packed 4-bit values with one fp32 scale per group of 32 values.
+  QInt4Group16F16,  // packed 4-bit values with one fp16 scale per group of 16 values.
+  QInt4Group16F32,  // packed 4-bit values with one fp32 scale per group of 16 values.
 };
 
 static constexpr const char* to_string(const DataTypeID_t dt_id) {
@@ -96,6 +127,14 @@ static constexpr const char* to_string(const DataTypeID_t dt_id) {
       return "quint8_rowwise_f32";
     case DataTypeID_t::QUint8RowwiseF16:
       return "quint8_rowwise_f16";
+    case DataTypeID_t::QInt4Group32F16:
+      return "qint4_group32_f16";
+    case DataTypeID_t::QInt4Group32F32:
+      return "qint4_group32_f32";
+    case DataTypeID_t::QInt4Group16F16:
+      return "qint4_group16_f16";
+    case DataTypeID_t::QInt4Group16F32:
+      return "qint4_group16_f32";
   }
   NVE_THROW_("Unknown data type ID!");
 }
@@ -134,6 +173,10 @@ enum class DataType_t : uint64_t {
   QInt8RowwiseF16 = make_dtype<int8_t>(DataTypeID_t::QInt8RowwiseF16),
   QUint8RowwiseF32 = make_dtype<uint8_t>(DataTypeID_t::QUint8RowwiseF32),
   QUint8RowwiseF16 = make_dtype<uint8_t>(DataTypeID_t::QUint8RowwiseF16),
+  QInt4Group32F16 = make_dtype<uint8_t>(DataTypeID_t::QInt4Group32F16),
+  QInt4Group32F32 = make_dtype<uint8_t>(DataTypeID_t::QInt4Group32F32),
+  QInt4Group16F16 = make_dtype<uint8_t>(DataTypeID_t::QInt4Group16F16),
+  QInt4Group16F32 = make_dtype<uint8_t>(DataTypeID_t::QInt4Group16F32),
 };
 
 static constexpr DataTypeID_t dtype_id(const DataType_t dtype) noexcept {
@@ -152,6 +195,16 @@ inline constexpr bool is_quant_rowwise(const DataType_t dtype) noexcept {
          dtype == DataType_t::QUint8RowwiseF32 || dtype == DataType_t::QUint8RowwiseF16;
 }
 
+// True for the group-wise 4-bit types: packed codes followed by one scale per group of values.
+inline constexpr bool is_quant_int4_group(const DataType_t dtype) noexcept {
+  return dtype == DataType_t::QInt4Group32F16 || dtype == DataType_t::QInt4Group32F32 ||
+         dtype == DataType_t::QInt4Group16F16 || dtype == DataType_t::QInt4Group16F32;
+}
+
+inline constexpr bool is_quantized(const DataType_t dtype) noexcept {
+  return is_quant_rowwise(dtype) || is_quant_int4_group(dtype);
+}
+
 // Float type used for rowwise-quantization parameters and native dequantized output. The F32/F16
 // suffix on a quantized dtype denotes this precision.
 inline DataType_t quant_rowwise_output_dtype(const DataType_t dtype) {
@@ -164,6 +217,34 @@ inline DataType_t quant_rowwise_output_dtype(const DataType_t dtype) {
       NVE_THROW_("Not a rowwise-quantized data type: ", static_cast<uint64_t>(dtype));
   }
   return DataType_t::Unknown;
+}
+
+inline DataType_t quantized_output_dtype(const DataType_t dtype) {
+  switch (dtype) {
+    case DataType_t::QInt4Group32F16: return DataType_t::Float16;
+    case DataType_t::QInt4Group32F32: return DataType_t::Float32;
+    case DataType_t::QInt4Group16F16: return DataType_t::Float16;
+    case DataType_t::QInt4Group16F32: return DataType_t::Float32;
+    default: return quant_rowwise_output_dtype(dtype);
+  }
+}
+
+// Number of values that share one scale in a group-wise 4-bit row.
+inline int64_t quant_int4_group_size(const DataType_t dtype) {
+  switch (dtype) {
+    case DataType_t::QInt4Group32F16: return 32;
+    case DataType_t::QInt4Group32F32: return 32;
+    case DataType_t::QInt4Group16F16: return 16;
+    case DataType_t::QInt4Group16F32: return 16;
+    default:
+      NVE_THROW_("Not a group-wise INT4 data type: ", static_cast<uint64_t>(dtype));
+  }
+  return 0;
+}
+
+// Stored bytes of one group of a group-wise 4-bit row: its code bytes and its scale.
+inline int64_t quant_int4_group_bytes(const DataType_t dtype) {
+  return quant_int4_group_size(dtype) / 2 + dtype_size(quantized_output_dtype(dtype));
 }
 
 // Number of trailing parameter values stored after each row's quantized values: symmetric QInt8
@@ -191,6 +272,13 @@ inline int64_t quant_rowwise_meta_bytes(const DataType_t dtype) {
 // Stored bytes for one row of num_elements values, including rowwise-quant metadata.
 // Throws instead of wrapping on negative or overflowing sizes.
 inline int64_t row_size_in_bytes(const DataType_t dtype, const int64_t num_elements) {
+  if (is_quant_int4_group(dtype)) {
+    const int64_t group_size = quant_int4_group_size(dtype);
+    NVE_CHECK_(num_elements > 0 && num_elements % group_size == 0,
+               "Group-wise INT4 row element count must be a positive multiple of ", group_size,
+               ", got ", num_elements);
+    return (num_elements / group_size) * quant_int4_group_bytes(dtype);
+  }
   NVE_CHECK_(num_elements >= 0, "Row element count must be non-negative, got ", num_elements);
   const uint64_t value_bytes = checked_mul(static_cast<uint64_t>(num_elements),
                                            static_cast<uint64_t>(dtype_size(dtype)), "Row size");
@@ -203,6 +291,17 @@ inline int64_t row_size_in_bytes(const DataType_t dtype, const int64_t num_eleme
 // Inverse of row_size_in_bytes(): value elements in a stored row, excluding rowwise-quant metadata.
 // Throws if the row holds no values or is not a whole number of elements.
 inline int64_t row_num_elements(const DataType_t dtype, const int64_t row_bytes) {
+  if (is_quant_int4_group(dtype)) {
+    const int64_t group_bytes = quant_int4_group_bytes(dtype);
+    const int64_t group_size = quant_int4_group_size(dtype);
+    NVE_CHECK_(row_bytes > 0 && row_bytes % group_bytes == 0,
+               "Group-wise INT4 row byte count must be a positive multiple of ", group_bytes,
+               ", got ", row_bytes);
+    const int64_t groups = row_bytes / group_bytes;
+    NVE_CHECK_(groups <= std::numeric_limits<int64_t>::max() / group_size,
+               "Group-wise INT4 row element count overflows result type");
+    return groups * group_size;
+  }
   const int64_t meta_bytes = is_quant_rowwise(dtype) ? quant_rowwise_meta_bytes(dtype) : 0;
   NVE_CHECK_(row_bytes > meta_bytes, "Row size ", row_bytes, " holds no values beyond its ",
              meta_bytes, " metadata bytes");
@@ -244,6 +343,14 @@ static constexpr DataType_t data_type(const DataTypeID_t dtype_id) {
       return DataType_t::QUint8RowwiseF32;
     case DataTypeID_t::QUint8RowwiseF16:
       return DataType_t::QUint8RowwiseF16;
+    case DataTypeID_t::QInt4Group32F16:
+      return DataType_t::QInt4Group32F16;
+    case DataTypeID_t::QInt4Group32F32:
+      return DataType_t::QInt4Group32F32;
+    case DataTypeID_t::QInt4Group16F16:
+      return DataType_t::QInt4Group16F16;
+    case DataTypeID_t::QInt4Group16F32:
+      return DataType_t::QInt4Group16F32;
     default:
       NVE_THROW_("Unknown data type ID!");
   }

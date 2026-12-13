@@ -19,6 +19,10 @@ from pynve.torch.nve_dtypes import nve_type_to_torch_type
 import pynve.nve as nve
 
 
+# The reducing pooling modes NVE supports ('concat' is not a reduction; 'max' is not implemented).
+POOLING_MODES = ("sum", "mean")
+
+
 def pooling_type_from_mode(mode: str, weighted: bool) -> "nve.PoolingType_t":
     """Convert a torch.nn.EmbeddingBag-style pooling mode to an nve.PoolingType_t.
 
@@ -34,7 +38,7 @@ def pooling_type_from_mode(mode: str, weighted: bool) -> "nve.PoolingType_t":
     if mode == 'mean':
         return nve.PoolingType_t.WeightedMean if weighted else nve.PoolingType_t.Mean
     raise ValueError(
-        f"Unsupported pooling mode {mode!r}; expected 'sum' or 'mean' "
+        f"Unsupported pooling mode {mode!r}; expected one of {POOLING_MODES} "
         "('concat' is handled separately). 'max' pooling is not implemented.")
 
 # ---------------------------------------------------------------------------
@@ -97,6 +101,8 @@ class NVEmbeddingOpTraining(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        # The kernel reads packed rows; autograd may pass strided/expanded grads.
+        grad_output = grad_output.contiguous()
         keys, weight = ctx.saved_tensors
         keys_flat = keys.reshape((1, -1))
         num_keys = keys_flat.numel()
@@ -174,6 +180,8 @@ class NVEmbeddingBagOpTraining(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        # The kernel reads packed rows; autograd may pass strided/expanded grads.
+        grad_output = grad_output.contiguous()
         if ctx.has_per_sample_weights:
             keys, weight, offsets, per_sample_weights = ctx.saved_tensors
         else:
@@ -190,6 +198,8 @@ class NVEmbeddingBagOpTraining(torch.autograd.Function):
         weight_dtype = nve.DataType_t.Unknown
         weight_ptr = 0
         if per_sample_weights is not None:
+            # Backprop reads weights as the gradient (table) dtype; forward allows either.
+            per_sample_weights = per_sample_weights.to(grad_output.dtype)
             weight_dtype = nve.DataType_t.Float32 if per_sample_weights.dtype == torch.float32 \
                            else nve.DataType_t.Float16
             weight_ptr = per_sample_weights.data_ptr()
@@ -235,6 +245,8 @@ class CacheEmbeddingOp(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        # The kernel reads packed rows; autograd may pass strided/expanded grads.
+        grad_output = grad_output.contiguous()
         keys, weight = ctx.saved_tensors
         keys_flat = keys.reshape((1, -1))
         num_keys = keys_flat.numel()
@@ -283,6 +295,8 @@ class CacheEmbeddingBagOp(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        # The kernel reads packed rows; autograd may pass strided/expanded grads.
+        grad_output = grad_output.contiguous()
         keys, weight, offsets, per_sample_weights = ctx.saved_tensors
         num_keys = keys.numel()
         embed_dim = grad_output.shape[-1]
@@ -291,6 +305,8 @@ class CacheEmbeddingBagOp(torch.autograd.Function):
         nve_op = weight.emb_layer
         stream = _current_stream_handle(weight.device)
         if per_sample_weights is not None:
+            # Backprop reads weights as the gradient (table) dtype; forward allows either.
+            per_sample_weights = per_sample_weights.to(grad_output.dtype)
             w_type = nve.DataType_t.Float32 if per_sample_weights.dtype == torch.float32 \
                      else nve.DataType_t.Float16
             pool = pooling_type_from_mode(ctx.mode, weighted=True)

@@ -166,12 +166,18 @@ public:
                 for (uint32_t j = 0; j < NUM_WAYS; j++)
                 {
                     auto tag = set_ways[j];
+                    // Empty ways hold the sentinel; erasing the sentinel key must not match them.
+                    if (tag == this->config_.sentinel_key)
+                    {
+                        continue;
+                    }
                     IndexT stored_key = embed_cache_construct_key<IndexT>(tag, set, this->num_sets_);
                     if (stored_key == input_key)
                     {
                         //hit
                         set_ways[j] = this->config_.sentinel_key;
                         context->list->entries[context->list->num_entries++] = {nullptr, nullptr, static_cast<uint32_t>(set), j, this->config_.sentinel_key};
+                        break;
                     }
                 }
             }

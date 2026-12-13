@@ -38,8 +38,8 @@
  * Thread-local error state
  * ============================================================================ */
 
-nve_status_t nve_set_error(nve_status_t status, const char* message);
-nve_status_t nve_set_error(nve_status_t status, const std::string& message);
+nve_status_t nve_set_error(nve_status_t status, const char* message) noexcept;
+nve_status_t nve_set_error(nve_status_t status, const std::string& message) noexcept;
 
 /* ============================================================================
  * Exception-catching macros
@@ -47,48 +47,18 @@ nve_status_t nve_set_error(nve_status_t status, const std::string& message);
 
 #define NVE_C_TRY try {
 
-/* Driver-API failures only exist in builds that link libcuda. */
-#ifndef NVE_DRIVERLESS_BUILD
-#define NVE_C_CATCH_DRIVER_                                         \
-  catch (const nve::RuntimeError<CUresult>& e) {                    \
-    return nve_set_error(e.result() == CUDA_ERROR_OUT_OF_MEMORY  \
-                             ? NVE_ERROR_OUT_OF_MEMORY : NVE_ERROR_CUDA, \
-                         e.to_string());                            \
-  }
-#else
-#define NVE_C_CATCH_DRIVER_
-#endif
+/* Maps the exception being handled to a status and writes its message into the fixed buffer
+ * (truncated, never allocates); call it only from a catch block. Shared by NVE_C_CATCH and the
+ * external-plugin NVE services so both report the same category. */
+nve_status_t nve_status_from_exception(char* message, size_t message_size) noexcept;
 
 #define NVE_C_CATCH                                                 \
   }                                                                 \
-  catch (const nve::ExternalPluginError& e) {                       \
-    /* round-trip the external plugin's validated status category */\
-    return nve_set_error(e.status(), e.what());                     \
-  }                                                                 \
-  catch (const std::bad_alloc& e) {                                 \
-    return nve_set_error(NVE_ERROR_OUT_OF_MEMORY, e.what());        \
-  }                                                                 \
-  catch (const nve::InvalidArgumentError& e) {                      \
-    return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, e.what());     \
-  }                                                                 \
-  catch (const std::invalid_argument& e) {                          \
-    return nve_set_error(NVE_ERROR_INVALID_ARGUMENT, e.what());     \
-  }                                                                 \
-  catch (const nve::NotImplementedError& e) {                       \
-    return nve_set_error(NVE_ERROR_NOT_IMPLEMENTED, e.what());      \
-  }                                                                 \
-  catch (const nve::RuntimeError<cudaError_t>& e) {                 \
-    /* to_string() carries the CUDA error name, what() only the expression */ \
-    return nve_set_error(e.error() == cudaErrorMemoryAllocation     \
-                             ? NVE_ERROR_OUT_OF_MEMORY : NVE_ERROR_CUDA, \
-                         e.to_string());                            \
-  }                                                                 \
-  NVE_C_CATCH_DRIVER_                                               \
-  catch (const std::exception& e) {                                 \
-    return nve_set_error(NVE_ERROR_RUNTIME, e.what());              \
-  }                                                                 \
   catch (...) {                                                     \
-    return nve_set_error(NVE_ERROR_RUNTIME, "Unknown error");       \
+    char nve_c_message[1024];                                       \
+    const nve_status_t nve_c_status =                               \
+        nve_status_from_exception(nve_c_message, sizeof(nve_c_message)); \
+    return nve_set_error(nve_c_status, nve_c_message);              \
   }
 
 /* ============================================================================
